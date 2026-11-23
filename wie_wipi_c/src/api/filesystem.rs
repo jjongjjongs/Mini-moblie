@@ -19,6 +19,9 @@ pub struct FileEntry {
 pub struct FilesystemState {
     next_fd: i32,
     entries: BTreeMap<i32, FileEntry>,
+    /// Each open database's number, as `MC_dbOpenDataBase` hands it out, and
+    /// where its handle lives. See `crate::api::database::open_database`.
+    databases: BTreeMap<i32, u32>,
 }
 
 impl Default for FilesystemState {
@@ -28,6 +31,7 @@ impl Default for FilesystemState {
             // successful dfs_open allocation.
             next_fd: 1,
             entries: BTreeMap::new(),
+            databases: BTreeMap::new(),
         }
     }
 }
@@ -39,6 +43,22 @@ pub fn new_state() -> SharedFilesystemState {
 }
 
 impl FilesystemState {
+    /// The lowest number no open database holds, now standing for `handle`.
+    pub(crate) fn register_database(&mut self, handle: u32) -> i32 {
+        let id = (1..).find(|id| !self.databases.contains_key(id)).unwrap_or(1);
+        self.databases.insert(id, handle);
+        id
+    }
+
+    /// Where the handle `id` stands for lives, while it is open.
+    pub(crate) fn database_handle(&self, id: i32) -> Option<u32> {
+        self.databases.get(&id).copied()
+    }
+
+    pub(crate) fn release_database(&mut self, id: i32) {
+        self.databases.remove(&id);
+    }
+
     fn register(&mut self, path: String, mode: i32, cursor: usize, append: bool) -> i32 {
         let fd = self.next_fd;
         self.next_fd = self.next_fd.wrapping_add(1);

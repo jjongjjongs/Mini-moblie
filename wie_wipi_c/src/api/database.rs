@@ -276,9 +276,16 @@ async fn open_database_named(context: &mut dyn WIPICContext, name: &str, create:
     let ptr_handle = context.alloc_raw(size_of::<DatabaseHandle>() as _)?;
     write_generic(context, ptr_handle, handle)?;
 
-    tracing::debug!("Created database handle {ptr_handle:#x} for {name}");
+    // What the title is handed is a small number standing for the handle, as
+    // a handset's own database list hands out, and not the handle's address.
+    // 엑시온 keeps it in a `short`: an address read back as a negative one, the
+    // title took `PhoenixData.Spr` for missing, closed it unread, and its hero
+    // walked about as a head with no body.
+    let id = context.filesystem_state().lock().register_database(ptr_handle);
 
-    Ok(ptr_handle as _)
+    tracing::debug!("Created database handle {id} ({ptr_handle:#x}) for {name}");
+
+    Ok(id)
 }
 
 /// LGT canonical `MC_dbOpenDataBase` (service 0x1f4).
@@ -1242,9 +1249,11 @@ pub async fn close_database_lgt(context: &mut dyn WIPICContext, db_id: i32) -> R
     // it. WIE has no equivalent host-side list, so invalidate the guest
     // sentinel first; otherwise freed memory can still look like a live
     // DatabaseHandle on a repeated close.
+    let address = handle_address(context, db_id).expect("loaded above");
     handle.magic = 0;
-    write_generic(context, db_id as _, handle)?;
-    context.free_raw(db_id as _, size_of::<DatabaseHandle>() as _)?;
+    write_generic(context, address, handle)?;
+    context.free_raw(address, size_of::<DatabaseHandle>() as _)?;
+    context.filesystem_state().lock().release_database(db_id);
 
     Ok(0)
 }
@@ -1261,7 +1270,9 @@ pub async fn close_database(context: &mut dyn WIPICContext, db_id: i32) -> Resul
     if handle.buffer_ptr != 0 && handle.buffer_capacity > 0 {
         context.free_raw(handle.buffer_ptr, handle.buffer_capacity)?;
     }
-    context.free_raw(db_id as _, size_of::<DatabaseHandle>() as _)?;
+    let address = handle_address(context, db_id).expect("loaded above");
+    context.free_raw(address, size_of::<DatabaseHandle>() as _)?;
+    context.filesystem_state().lock().release_database(db_id);
 
     Ok(0) // success
 }
@@ -1413,7 +1424,7 @@ pub async fn seek_record_single(context: &mut dyn WIPICContext, db_id: i32, offs
     handle.read_cursor = position;
     handle.write_cursor = position;
     handle.untouched = 0;
-    write_generic(context, db_id as _, handle)?;
+    store_handle(context, db_id, handle)?;
 
     Ok(position as i32)
 }
@@ -1547,7 +1558,7 @@ pub async fn stream_write(context: &mut dyn WIPICContext, db_id: i32, buf_ptr: W
     if new_end > handle.buffer_len {
         handle.buffer_len = new_end;
     }
-    write_generic(context, db_id as _, handle)?;
+    store_handle(context, db_id, handle)?;
 
     // Write-through to disk on every stream_write. Some titles tear down
     // the game without making a final `close_database` call after their
@@ -1720,7 +1731,7 @@ pub async fn stream_read(context: &mut dyn WIPICContext, db_id: i32, buf_ptr: WI
     };
     if handle.untouched != 0 {
         handle.untouched = 0;
-        write_generic(context, db_id as _, handle)?;
+        store_handle(context, db_id, handle)?;
     }
 
     if handle.read_cursor >= handle.buffer_len {
@@ -1741,7 +1752,7 @@ pub async fn stream_read(context: &mut dyn WIPICContext, db_id: i32, buf_ptr: WI
     context.write_bytes(buf_ptr, &data)?;
 
     handle.read_cursor += take;
-    write_generic(context, db_id as _, handle)?;
+    store_handle(context, db_id, handle)?;
 
     Ok(take as _)
 }
@@ -1814,7 +1825,7 @@ pub async fn select_record_ktf(context: &mut dyn WIPICContext, db_id: i32, rec_i
     handle.read_cursor = offset;
     handle.write_cursor = offset;
     handle.untouched = 0;
-    write_generic(context, db_id as _, handle)?;
+    store_handle(context, db_id, handle)?;
 
     Ok(offset as i32)
 }
@@ -2143,11 +2154,25 @@ fn store_name(name: String) -> String {
     if trimmed.len() == name.len() { name } else { String::from(trimmed) }
 }
 
-fn load_handle(context: &mut dyn WIPICContext, db_id: i32) -> Result<Option<DatabaseHandle>> {
-    if db_id < 0x10000 {
-        return Ok(None);
+/// Where the handle the title holds as `db_id` lives, while it is open.
+fn handle_address(context: &mut dyn WIPICContext, db_id: i32) -> Option<u32> {
+    context.filesystem_state().lock().database_handle(db_id)
+}
+
+/// Writes back a handle `load_handle` read, if it is still open.
+fn store_handle(context: &mut dyn WIPICContext, db_id: i32, handle: DatabaseHandle) -> Result<()> {
+    if let Some(address) = handle_address(context, db_id) {
+        write_generic(context, address, handle)?;
     }
-    let handle: DatabaseHandle = read_generic(context, db_id as _)?;
+
+    Ok(())
+}
+
+fn load_handle(context: &mut dyn WIPICContext, db_id: i32) -> Result<Option<DatabaseHandle>> {
+    let Some(address) = handle_address(context, db_id) else {
+        return Ok(None);
+    };
+    let handle: DatabaseHandle = read_generic(context, address)?;
     if handle.magic != DATABASE_HANDLE_MAGIC {
         return Ok(None);
     }
@@ -3163,6 +3188,27 @@ mod tests {
         let mut data = [0; 4];
         context.read_bytes(0x2100, &mut data).unwrap();
         assert_eq!(data, [1, 2, 3, 4]);
+    }
+
+    /// 엑시온 keeps the number in a `short`, and goes on only if it is positive.
+    #[futures_test::test]
+    async fn an_open_database_is_a_small_number() {
+        let mut context = database_test_context();
+        context.write_bytes(0x1000, b"first\0").unwrap();
+        context.write_bytes(0x1100, b"second\0").unwrap();
+
+        let first = open_database(&mut context, 0x1000, 4, 1).await.unwrap();
+        let second = open_database(&mut context, 0x1100, 4, 1).await.unwrap();
+        assert_eq!((first, second), (1, 2));
+        assert!(i16::try_from(second).is_ok_and(|x| x > 0));
+
+        context.write_bytes(0x2000, &[7]).unwrap();
+        assert_eq!(stream_write(&mut context, second, 0x2000, 1).await.unwrap(), 1);
+
+        // Closed, its number is free for the next one, and no longer names it.
+        assert_eq!(close_database(&mut context, first).await.unwrap(), 0);
+        assert_eq!(close_database(&mut context, first).await.unwrap(), -25);
+        assert_eq!(open_database(&mut context, 0x1000, 1, 1).await.unwrap(), 1);
     }
 
     #[futures_test::test]
