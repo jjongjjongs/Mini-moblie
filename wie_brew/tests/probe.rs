@@ -3,6 +3,9 @@
 //! - `WIE_BREW_ZIP`  - path to the `.zip` archive (msd+jar+...). Unset -> no-op.
 //! - `WIE_TICKS`    - how many ticks to run (default 4000).
 //! - `WIE_LAST_PPM` - when set, the last painted frame is written here as a PPM.
+//! - `WIE_EXTENT`   - when set, the box every frame's non-black pixels fall in,
+//!   over the whole run: a title drawn for a smaller panel than it was given
+//!   leaves the rest of the screen black.
 //! - `WIE_WATCH`    - branch traces and write watches, as `wie_backend::probe::set_watches`
 //!   reads them (`pc:10ee6e/2000,w:40100000`).
 
@@ -22,6 +25,8 @@ struct Captured {
     height: u32,
     pixels: Vec<u8>,
     frames: u32,
+    /// Left, top, right and bottom, exclusive, of what was ever drawn.
+    extent: Option<(u32, u32, u32, u32)>,
 }
 
 #[derive(Clone)]
@@ -41,10 +46,16 @@ impl Screen for CaptureScreen {
         c.height = image.height();
         c.frames += 1;
         let mut pixels = Vec::with_capacity((image.width() * image.height() * 3) as usize);
-        for color in image.colors() {
+        let width = image.width();
+        for (index, color) in image.colors().into_iter().enumerate() {
             pixels.push(color.r);
             pixels.push(color.g);
             pixels.push(color.b);
+            if (color.r, color.g, color.b) != (0, 0, 0) {
+                let (x, y) = (index as u32 % width, index as u32 / width);
+                let (left, top, right, bottom) = c.extent.unwrap_or((x, y, x + 1, y + 1));
+                c.extent = Some((left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1)));
+            }
         }
         c.pixels = pixels;
     }
@@ -233,6 +244,18 @@ fn brew_probe() {
         c.width,
         c.height
     );
+    if std::env::var("WIE_EXTENT").is_ok() {
+        match c.extent {
+            Some((left, top, right, bottom)) => eprintln!(
+                "[probe] drawn from {left},{top} to {right},{bottom}: {}x{} of {}x{}",
+                right - left,
+                bottom - top,
+                c.width,
+                c.height
+            ),
+            None => eprintln!("[probe] nothing but black was drawn"),
+        }
+    }
     match &stopped {
         Some(error) => {
             // A trace still filling when the run stopped is the part that

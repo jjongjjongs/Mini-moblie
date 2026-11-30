@@ -640,6 +640,10 @@ const QUIRKS: &[(TitlePlatform, &str, TitleQuirks)] = &[
     // 176-wide pictures and anchors its talk boxes to the bottom, so the town
     // and the shop sat in a band with the speaker a hundred rows below them.
     (TitlePlatform::Ktf, "0102884A", panel(176, 220)),
+    // 스틸암즈 (엣데이터): drawn for 176x220 and names no size in its
+    // descriptor. Its title tank is a 176-wide picture, which on 240x320 ended
+    // in a hard edge two thirds of the way across a white screen.
+    (TitlePlatform::Ktf, "0102988E", panel(176, 220)),
     // 머리좀써봐앨리스 (나스카): drawn for a 128x160 handset. On 240x320 its
     // title logo stayed in the corner while the pictures it centres and
     // bottom-anchors drifted apart from it.

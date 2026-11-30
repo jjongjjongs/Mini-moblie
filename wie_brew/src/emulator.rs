@@ -35,6 +35,32 @@ const SMALLER_PANELS: &[(u32, (u32, u32))] = &[
     // 트레저헌터: its story and its scenes are 120x146 pictures, drawn from
     // the top-left.
     (9824, (120, 146)),
+    // Measured by running each one on a 176x220 panel and taking the box
+    // everything it drew in fell into (the BREW probe's WIE_EXTENT), then
+    // trying the handset sizes of the time for the one it fills edge to edge.
+    // Some draw from the top-left corner and leave the rest black; the rest
+    // centre themselves, which on a larger panel is a small picture in a black
+    // frame.
+    // 떡먹는용만이: 146 tall at every width, its scenery stretched across.
+    (4615, (120, 146)),
+    // heroes.mod (Lineage): a 120x146 screen, centred.
+    (8384, (120, 146)),
+    // manma.mod: its menu scroll fills 120x146 exactly.
+    (8468, (120, 146)),
+    // 메탈솔저: 120 wide at every panel, and 160 tall.
+    (4776, (120, 160)),
+    // 미니게임100: 120x146 from the top-left whatever the panel.
+    (7905, (120, 146)),
+    // baseball.mod (Mobion): 120 wide, its logo set at the bottom of the panel.
+    (8993, (120, 146)),
+    // jrsamp.mod: 120 wide from the top-left.
+    (6207, (120, 146)),
+    // 이조시대목욕탕: 120x160; at 146 the player at the bottom is cut off.
+    (8684, (120, 160)),
+    // KBO실황야구2004: a 120x146 screen, centred.
+    (7353, (120, 146)),
+    // 스트라이커즈1945: 120 wide, centred top to bottom.
+    (2097, (120, 146)),
 ];
 
 /// The licence file a title binds to the handset it was bought on.

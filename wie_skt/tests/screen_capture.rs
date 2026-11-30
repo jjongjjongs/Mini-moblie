@@ -569,7 +569,7 @@ fn skt_archive_probe() {
     // The panel the archive names for itself, which is what the Android
     // frontend gives it too. Without this a capture runs a 176x220 title on a
     // 240x320 screen and shows a layout no handset ever did.
-    let native_size = None::<(u32, u32)>;
+    let native_size = SktEmulator::screen_size(&archive);
     // `WIE_SCR_W`/`WIE_SCR_H` try the title on another panel instead.
     let native_size = match (
         std::env::var("WIE_SCR_W").ok().and_then(|x| x.parse().ok()),

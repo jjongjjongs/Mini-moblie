@@ -79,8 +79,11 @@ impl SktEmulator {
     pub fn screen_size(archive: &[u8]) -> Option<(u32, u32)> {
         let files = extract_zip(archive).ok()?;
         let (filename, data) = files.iter().find(|x| x.0.ends_with(".msd"))?;
+        let msd = SktMsd::parse(filename, data);
 
-        title_quirks(TitlePlatform::Skt, &SktMsd::parse(filename, data).id).screen_size
+        title_quirks(TitlePlatform::Skt, &msd.id)
+            .screen_size
+            .or_else(|| skvm_panel(&msd.properties))
     }
 
     fn load(
@@ -304,9 +307,39 @@ impl SktMsd {
     }
 }
 
+/// SK-VM titles drawn for a smaller picture than the panel, by the content
+/// number their store gave them - the `jid` of `MIDlet-X-Update-URL`. Their
+/// descriptors carry no `DD-ProgName`, and the file is named after its slot on
+/// the handset (`4.msd`), so that number is the one thing that says which
+/// title this is.
+const SKVM_PANELS: &[(&str, (u32, u32))] = &[
+    // 러브헌터 에로스 (팔라딘): centres a 176x178 picture on whatever panel it
+    // is given - on 240x320 a small square in a wide black frame, on 176x220
+    // a band between black strips.
+    ("20303", (176, 178)),
+];
+
+fn skvm_panel(properties: &BTreeMap<String, String>) -> Option<(u32, u32)> {
+    let url = properties.get("MIDlet-X-Update-URL")?;
+    let jid = url.split(['?', '&']).find_map(|x| x.strip_prefix("jid="))?;
+
+    SKVM_PANELS.iter().find(|(id, _)| *id == jid).map(|(_, panel)| *panel)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SktMsd;
+    use super::{SktMsd, skvm_panel};
+
+    #[test]
+    fn an_skvm_title_is_known_by_its_store_content_number() {
+        let msd = SktMsd::parse(
+            "[SKVM6] Love Hunter eros/4.msd",
+            b"MIDlet-1:LoveHunter,,eros.LoveHunter\r\nMIDlet-X-Update-URL: http://cds.nate.com:12000/SkvmMsd/SkvmMsdPro.dll?cid=35162&jid=20303\r\n",
+        );
+
+        assert_eq!(skvm_panel(&msd.properties), Some((176, 178)));
+        assert_eq!(skvm_panel(&SktMsd::parse("4.msd", b"MIDlet-1:A,,a.A\n").properties), None);
+    }
 
     #[test]
     fn a_descriptor_gives_up_its_id_and_main_class() {
