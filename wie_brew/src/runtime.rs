@@ -109,6 +109,14 @@ const SHELL_CLOSE_APPLET: u32 = 0x18;
 const SHELL_ACTIVE_APPLET: u32 = 0x20;
 const SHELL_SCHEDULE: u32 = 0x2c;
 const SHELL_CANCEL_TIMER: u32 = 0x30;
+/// `GetHandler(kind, type)`: the class that handles a MIME type.
+///
+/// 블루 makes its pictures out of bitmaps it unpacks itself: a memory stream
+/// over the bitmap, the viewer class `image/bmp` names, an instance of it and
+/// `SetStream`. Answered no class, it went on with no picture at all.
+const SHELL_GET_HANDLER: u32 = 0x80;
+/// The class answered for a bitmap viewer, which makes an `IImage`.
+const CLASS_BITMAP_VIEWER: u32 = 0x100_1030;
 /// `LoadResString(file, number, buffer, size)`.
 const SHELL_LOAD_STRING: u32 = 0x44;
 const SHELL_LOAD_RESOURCE: u32 = 0x48;
@@ -125,6 +133,7 @@ const PICTURE_DRAW: u32 = 0x08;
 const PICTURE_DRAW_FRAME: u32 = 0x0c;
 const PICTURE_INFORMATION: u32 = 0x10;
 const PICTURE_SET_PARAMETER: u32 = 0x14;
+const PICTURE_SET_STREAM: u32 = 0x20;
 
 // What `IIMAGE_SetParm` sets.
 const PICTURE_FRAME_WIDTH: u32 = 1;
@@ -1023,6 +1032,16 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
             Ok(1)
         }
         (Surface::Shell, SHELL_LOAD_STRING) => brew.load_string(core).await,
+        (Surface::Shell, SHELL_GET_HANDLER) => {
+            let kind = core.read_param(2)?;
+            let kind = if kind == 0 { Vec::new() } else { read_string(core, kind)? };
+            Ok(if kind.eq_ignore_ascii_case(b"image/bmp") {
+                CLASS_BITMAP_VIEWER
+            } else {
+                0
+            })
+        }
+        (Surface::Picture, PICTURE_SET_STREAM) => brew.set_picture_stream(core),
         (Surface::Shell, SHELL_LOAD_RESOURCE) => brew.load_resource(core).await,
         (Surface::Shell, SHELL_LOAD_IMAGE) => brew.load_image(core).await,
         (Surface::Picture, PICTURE_ADD_REFERENCE) => Ok(1),
@@ -1642,6 +1661,8 @@ impl Brew {
 
         let object = if identifier == INTERFACE_MEMORY_STREAM {
             self.memory_stream(core)?
+        } else if identifier == CLASS_BITMAP_VIEWER {
+            self.new_picture(core, 0, 0, Vec::new())?
         } else {
             self.interface_object(core, identifier)?
         };
@@ -2334,6 +2355,11 @@ impl Brew {
             }
         };
 
+        self.new_picture(core, width, height, pixels)
+    }
+
+    /// An `IImage` object over these pixels.
+    fn new_picture(&self, core: &mut ArmCore, width: u32, height: u32, pixels: Vec<u16>) -> Result<u32> {
         let table = match self.state.lock().picture_table {
             0 => None,
             table => Some(table),
@@ -2360,6 +2386,46 @@ impl Brew {
         );
 
         Ok(object)
+    }
+
+    /// `IImage_SetStream(stream)`: the picture becomes the bitmap the stream
+    /// holds, read now - the title releases the stream straight after.
+    fn set_picture_stream(&self, core: &mut ArmCore) -> Result<u32> {
+        let [object, stream] = params(core)?;
+        let Some((from, length)) = self
+            .state
+            .lock()
+            .streams
+            .get(&stream)
+            .map(|x| (x.buffer + x.position, x.size.saturating_sub(x.position).min(MAX_TRANSFER)))
+        else {
+            return Ok(0);
+        };
+        if from == 0 || length == 0 {
+            return Ok(0);
+        }
+
+        let data = read_bytes(core, from, length)?;
+        let decoded = match bitmap::decode(&data) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                tracing::warn!("BREW picture stream: {error}");
+                return Ok(0);
+            }
+        };
+        let (width, height) = (decoded.width(), decoded.height());
+        let pixels: Vec<u16> = decoded.colors().into_iter().map(Rgb565Pixel::from_color).collect();
+
+        if let Some(picture) = self.state.lock().pictures.get_mut(&object) {
+            *picture = Picture {
+                pixels: VecImageBuffer::<Rgb565Pixel>::from_raw(width, height, pixels),
+                frame_width: width,
+                offset: (0, 0),
+                size: None,
+            };
+        }
+
+        Ok(0)
     }
 
     /// Frame `frame` of a picture, at `x`, `y`, keyed on magenta.

@@ -234,7 +234,12 @@ fn brew_probe() {
         c.height
     );
     match &stopped {
-        Some(error) => eprintln!("[probe] STOPPED: {error:?}"),
+        Some(error) => {
+            // A trace still filling when the run stopped is the part that
+            // shows how it got there.
+            wie_backend::probe::flush();
+            eprintln!("[probe] STOPPED: {error:?}")
+        }
         None => eprintln!("[probe] ran to the tick limit without stopping"),
     }
 
