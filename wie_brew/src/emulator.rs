@@ -61,6 +61,18 @@ const SMALLER_PANELS: &[(u32, (u32, u32))] = &[
     (7353, (120, 146)),
     // 스트라이커즈1945: 120 wide, centred top to bottom.
     (2097, (120, 146)),
+    // 사이버포뮬러: 120x146 down to its soft-key labels; on 176x220 its last
+    // column of pictures was smeared across the rest of the row.
+    (7685, (120, 146)),
+    // 라이덴: its title, menus and playfield fill 120x146; on 176x220 the
+    // menus were drawn over the title's PRESS ANY KEY, which nothing cleared.
+    (4485, (120, 146)),
+    // 만땅주유소: its boxes and its game screen are 120x146.
+    (6856, (120, 146)),
+    // lifego.mod (맞고): title, menus and dialogs fill 120x146.
+    (8814, (120, 146)),
+    // 아기올림픽: its prompts and its 120x120 pictures fit 120x146.
+    (4067, (120, 146)),
 ];
 
 /// The licence file a title binds to the handset it was bought on.

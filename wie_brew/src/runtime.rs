@@ -72,6 +72,8 @@ const SLOT_STRING_JOIN: u32 = 0x0c;
 const SLOT_STRING_COMPARE: u32 = 0x10;
 const SLOT_STRING_SIZE: u32 = 0x14;
 const SLOT_FORMAT: u32 = 0x20;
+/// `WSTRCPY(destination, source)`: wide text copied with its null.
+const SLOT_WIDE_COPY: u32 = 0x24;
 /// `WSTRCMP`: two wide texts compared unit by unit.
 const SLOT_WIDE_COMPARE: u32 = 0x2c;
 /// `WSTRLEN`: wide text's length in units.
@@ -137,10 +139,18 @@ const PICTURE_INFORMATION: u32 = 0x10;
 const PICTURE_SET_PARAMETER: u32 = 0x14;
 const PICTURE_SET_STREAM: u32 = 0x20;
 
-// What `IIMAGE_SetParm` sets.
-const PICTURE_FRAME_WIDTH: u32 = 1;
-const PICTURE_OFFSET: u32 = 4;
-const PICTURE_SIZE: u32 = 5;
+// What `IIMAGE_SetParm` sets, numbered as this handset's BREW numbers them.
+//
+// Every title in a batch of thirty that draws parts of a picture sets two
+// parameters before each draw, always as a pair, and a third now and then:
+// 0 is the size of the part - 8x8 and 16x16 for 270a6e16's tiles, 6x13 for
+// 마그나카르타's glyphs - 1 is where it starts, in steps of those, and 3 the
+// raster operation, almost always 7. These were read as the frame width, an
+// unused number and the size, so every part drawn was the whole sheet from
+// its corner: 마그나카르타's title screen came out as its font and its
+// sprites laid over each other.
+const PICTURE_SIZE: u32 = 0;
+const PICTURE_OFFSET: u32 = 1;
 
 /// The resource kind pictures are kept under.
 const RESOURCE_IMAGE: u16 = 6;
@@ -344,6 +354,9 @@ const TEXT_COLOUR_ITEM: u32 = 1;
 /// `ClearScreen` - paints with.
 const BACKGROUND_COLOUR_ITEM: u32 = 2;
 /// `RGB_NONE`.
+/// `IDF_RECT_FRAME` and `IDF_RECT_FILL`, what `DrawRect` is to do.
+const RECT_FRAME: u32 = 0x1;
+const RECT_FILL: u32 = 0x2;
 const NO_COLOUR: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -864,6 +877,23 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
             }
             Ok(buffer)
         }
+        (Surface::Platform, SLOT_WIDE_COPY) => {
+            // 미노스전기2 copies its names with it on the way up.
+            let [destination, source] = params(core)?;
+            if destination != 0 && source != 0 {
+                let mut bytes = Vec::new();
+                for index in 0..MAX_TEXT as u32 {
+                    let unit = read_bytes(core, source + index * 2, 2)?;
+                    let end = unit == [0, 0];
+                    bytes.extend_from_slice(&unit);
+                    if end {
+                        break;
+                    }
+                }
+                core.write_bytes(destination, &bytes)?;
+            }
+            Ok(destination)
+        }
         (Surface::Platform, SLOT_WIDE_COMPARE) => {
             // 아기올림픽 compares its saved player's name with it on the way
             // up.
@@ -1093,7 +1123,6 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
             let mut state = brew.state.lock();
             if let Some(picture) = state.pictures.get_mut(&object) {
                 match parameter {
-                    PICTURE_FRAME_WIDTH => picture.frame_width = first,
                     PICTURE_OFFSET => picture.offset = (first as i32, second as i32),
                     PICTURE_SIZE => picture.size = Some((first, second)),
                     // The raster operation: every picture is drawn keyed on
@@ -1909,12 +1938,24 @@ impl Brew {
         Ok(1)
     }
 
-    /// Fills the rectangle at `r1` (four 16-bit fields), or the whole screen
-    /// when that is null, with the packed colour in `r3`. `RGB_NONE` there is
-    /// an erase, in the background colour: 불꽃놀이XG sets that to black and
-    /// clears its night sky so, which came out white.
+    /// `DrawRect(rectangle, frame, fill, flags)`: the rectangle at `r1` (four
+    /// 16-bit fields), or the whole screen when that is null, filled with
+    /// `fill` when the flags say to and outlined in `frame` when they say to.
+    ///
+    /// A fill of `RGB_NONE` is an erase, in the background colour: 불꽃놀이XG
+    /// sets that to black and clears its night sky so, which came out white.
+    /// A frame of `RGB_NONE` is no frame. The flags were not read at all, so
+    /// every call filled: 블루 outlines its message box in blue over a black
+    /// fill it has already drawn, with the fill left `RGB_NONE`, and the box
+    /// came out a white block over its menu with the message lost in it.
+    /// Flags naming neither are taken as a fill, as every call was before.
     fn draw_rectangle(&self, core: &mut ArmCore) -> Result<u32> {
-        let [_, rectangle, _, colour] = params(core)?;
+        let [_, rectangle, frame, colour] = params(core)?;
+        let flags = core.read_param(4)?;
+        let (fills, frames) = match flags & (RECT_FRAME | RECT_FILL) {
+            0 => (true, false),
+            flags => (flags & RECT_FILL != 0, flags & RECT_FRAME != 0),
+        };
 
         let mut state = self.state.lock();
         let colour = if colour == NO_COLOUR {
@@ -1934,7 +1975,16 @@ impl Brew {
         };
 
         if w > 0 && h > 0 {
-            state.screen.fill_rect(x, y, w as u32, h as u32, packed_colour(colour), clip);
+            if fills {
+                state.screen.fill_rect(x, y, w as u32, h as u32, packed_colour(colour), clip);
+            }
+            if frames && frame != NO_COLOUR {
+                let ink = packed_colour(frame);
+                state.screen.fill_rect(x, y, w as u32, 1, ink, clip);
+                state.screen.fill_rect(x, y + h - 1, w as u32, 1, ink, clip);
+                state.screen.fill_rect(x, y, 1, h as u32, ink, clip);
+                state.screen.fill_rect(x + w - 1, y, 1, h as u32, ink, clip);
+            }
         }
 
         Ok(1)
