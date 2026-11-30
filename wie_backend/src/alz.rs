@@ -12,10 +12,12 @@
 //!   sizes at that width; then the name and the data;
 //! - `CLZ\x01` where the entries end.
 //!
-//! Names are EUC-KR, all numbers little-endian. Stored and deflated entries
-//! are read; an encrypted one, or one packed with bzip2 or ALZip's own method,
-//! is reported rather than skipped, so the player is told why the title does
-//! not start.
+//! Names are EUC-KR, all numbers little-endian. Stored, deflated and
+//! bzip2-packed entries are read - the last in ALZip's own framing, see
+//! [`dlz`]; an encrypted one, or one in a method of ALZip's own, is reported
+//! rather than skipped, so the player is told why the title does not start.
+
+mod dlz;
 
 use alloc::{
     collections::BTreeMap,
@@ -95,7 +97,7 @@ pub fn extract_alz(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
             METHOD_DEFLATE => {
                 miniz_oxide::inflate::decompress_to_vec(body).map_err(|error| invalid(&format!("{name} does not inflate: {error:?}")))?
             }
-            METHOD_BZIP2 => return Err(WieError::FatalError(format!("{name}: bzip2 alz entries are not supported"))),
+            METHOD_BZIP2 => dlz::decompress(body, stored as usize).map_err(|error| invalid(&format!("{name}: {error}")))?,
             _ => return Err(WieError::FatalError(format!("{name}: alz method {method} is not supported"))),
         };
         if contents.len() as u64 != stored || crc32(&contents) != crc {

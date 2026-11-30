@@ -72,6 +72,8 @@ const SLOT_STRING_JOIN: u32 = 0x0c;
 const SLOT_STRING_COMPARE: u32 = 0x10;
 const SLOT_STRING_SIZE: u32 = 0x14;
 const SLOT_FORMAT: u32 = 0x20;
+/// `WSTRCMP`: two wide texts compared unit by unit.
+const SLOT_WIDE_COMPARE: u32 = 0x2c;
 /// `WSTRLEN`: wide text's length in units.
 const SLOT_WIDE_LENGTH: u32 = 0x30;
 const SLOT_CREATE_OBJECT: u32 = 0x64;
@@ -861,6 +863,31 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
                 core.write_bytes(buffer, &bytes)?;
             }
             Ok(buffer)
+        }
+        (Surface::Platform, SLOT_WIDE_COMPARE) => {
+            // 아기올림픽 compares its saved player's name with it on the way
+            // up.
+            let [first, second] = params(core)?;
+            if first == 0 || second == 0 {
+                return Ok(0);
+            }
+            let wide = |core: &ArmCore, address: u32| -> Result<Vec<u16>> {
+                let mut units = Vec::new();
+                for index in 0..MAX_TEXT as u32 {
+                    let unit: u16 = read_generic(core, address + index * 2)?;
+                    if unit == 0 {
+                        break;
+                    }
+                    units.push(unit);
+                }
+                Ok(units)
+            };
+            let (left, right) = (wide(core, first)?, wide(core, second)?);
+            Ok(match left.cmp(&right) {
+                core::cmp::Ordering::Less => u32::MAX,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            })
         }
         (Surface::Platform, SLOT_WIDE_LENGTH) => {
             let address = core.read_param(0)?;

@@ -32,6 +32,9 @@ const SMALLER_PANELS: &[(u32, (u32, u32))] = &[
     // the bottom-left corner; at 120x146 the message box covered the status
     // line. 120x160 is the one size where all three meet edge to edge.
     (4867, (120, 160)),
+    // 트레저헌터: its story and its scenes are 120x146 pictures, drawn from
+    // the top-left.
+    (9824, (120, 146)),
 ];
 
 /// The licence file a title binds to the handset it was bought on.
