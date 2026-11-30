@@ -102,6 +102,25 @@ const SHELL_CANCEL_TIMER: u32 = 0x30;
 const SHELL_LOAD_RESOURCE: u32 = 0x48;
 const SHELL_FREE_RESOURCE: u32 = 0x50;
 const SHELL_POST_EVENT: u32 = 0x54;
+/// `ISHELL_LoadResImage(shell, file, number)`: a picture out of a resource
+/// file, as an `IImage`. See [`Brew::load_image`].
+const SHELL_LOAD_IMAGE: u32 = 0x4c;
+
+// An `IImage`'s methods.
+const PICTURE_ADD_REFERENCE: u32 = 0x00;
+const PICTURE_RELEASE: u32 = 0x04;
+const PICTURE_DRAW: u32 = 0x08;
+const PICTURE_DRAW_FRAME: u32 = 0x0c;
+const PICTURE_INFORMATION: u32 = 0x10;
+const PICTURE_SET_PARAMETER: u32 = 0x14;
+
+// What `IIMAGE_SetParm` sets.
+const PICTURE_FRAME_WIDTH: u32 = 1;
+const PICTURE_OFFSET: u32 = 4;
+const PICTURE_SIZE: u32 = 5;
+
+/// The resource kind pictures are kept under.
+const RESOURCE_IMAGE: u16 = 6;
 
 // The interfaces, by the number the module queries.
 const INTERFACE_DISPLAY: u32 = 0x100_1001;
@@ -262,6 +281,8 @@ const NO_COLOUR: u32 = u32::MAX;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
     Platform,
+    /// Every `IImage` the title loads: one table, an object each.
+    Picture,
     Shell,
     File,
     Interface(u32),
@@ -303,8 +324,18 @@ struct OpenFile {
     writable: bool,
 }
 
+/// An `IImage`: the picture, and how much of it a draw takes.
+struct Picture {
+    pixels: VecImageBuffer<Rgb565Pixel>,
+    frame_width: u32,
+    offset: (i32, i32),
+    size: Option<(u32, u32)>,
+}
+
 struct State {
     surfaces: Vec<(Surface, u32)>,
+    pictures: BTreeMap<u32, Picture>,
+    picture_table: u32,
     interfaces: BTreeMap<u32, u32>,
     blocks: BTreeMap<u32, u32>,
     application: u32,
@@ -369,6 +400,8 @@ impl Brew {
         let brew = Self {
             system: system.clone(),
             state: Arc::new(Mutex::new(State {
+                pictures: BTreeMap::new(),
+                picture_table: 0,
                 surfaces: Vec::new(),
                 interfaces: BTreeMap::new(),
                 blocks: BTreeMap::new(),
@@ -614,6 +647,21 @@ fn native_pixels(image: &VecImageBuffer<ArgbPixel>) -> Vec<u8> {
         .collect()
 }
 
+/// A SIS picture's width and height.
+///
+/// ```text
+/// "SAF\0", 0x02, u16 BE total length, 07 00 02 00, header length (0x1d),
+/// 01 0a, u8 width, u8 height, ...
+/// ```
+fn sis_size(data: &[u8]) -> Option<(u32, u32)> {
+    if !data.starts_with(b"SAF\0") {
+        return None;
+    }
+    let (width, height) = (*data.get(14)? as u32, *data.get(15)? as u32);
+
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 fn full_clip(width: u32, height: u32) -> Clip {
     Clip { x: 0, y: 0, width, height }
 }
@@ -795,6 +843,39 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
             Ok(1)
         }
         (Surface::Shell, SHELL_LOAD_RESOURCE) => brew.load_resource(core).await,
+        (Surface::Shell, SHELL_LOAD_IMAGE) => brew.load_image(core).await,
+        (Surface::Picture, PICTURE_ADD_REFERENCE) => Ok(1),
+        (Surface::Picture, PICTURE_RELEASE) => {
+            let object = core.read_param(0)?;
+            if brew.state.lock().pictures.remove(&object).is_some() {
+                brew.free(core, object)?;
+            }
+            Ok(0)
+        }
+        (Surface::Picture, PICTURE_DRAW) => {
+            let [object, x, y] = params(core)?;
+            brew.draw_picture(object, 0, x as i32, y as i32)
+        }
+        (Surface::Picture, PICTURE_DRAW_FRAME) => {
+            let [object, frame, x, y] = params(core)?;
+            brew.draw_picture(object, frame, x as i32, y as i32)
+        }
+        (Surface::Picture, PICTURE_INFORMATION) => brew.picture_information(core),
+        (Surface::Picture, PICTURE_SET_PARAMETER) => {
+            let [object, parameter, first, second] = params(core)?;
+            let mut state = brew.state.lock();
+            if let Some(picture) = state.pictures.get_mut(&object) {
+                match parameter {
+                    PICTURE_FRAME_WIDTH => picture.frame_width = first,
+                    PICTURE_OFFSET => picture.offset = (first as i32, second as i32),
+                    PICTURE_SIZE => picture.size = Some((first, second)),
+                    // The raster operation: every picture is drawn keyed on
+                    // magenta, as `IDISPLAY_BitBlt` draws them here.
+                    _ => {}
+                }
+            }
+            Ok(0)
+        }
         (Surface::Shell, SHELL_FREE_RESOURCE) => {
             brew.free(core, core.read_param(1)?)?;
             Ok(0)
@@ -951,6 +1032,7 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
             let arguments: [u32; 4] = params(core)?;
             let name = match surface {
                 Surface::Platform => "platform".to_string(),
+                Surface::Picture => "picture".to_string(),
                 Surface::Shell => "shell".to_string(),
                 Surface::File => "file".to_string(),
                 Surface::Interface(id) => format!("interface {id:#x}"),
@@ -1784,6 +1866,162 @@ impl Brew {
         if !data.is_empty() {
             filesystem.write(key, 0, data).await;
         }
+    }
+
+    /// `ISHELL_LoadResImage(shell, file, number)`: the picture item `number`
+    /// of a resource file, as an `IImage` whose methods draw it.
+    ///
+    /// A picture item opens with its own length and the type of what follows:
+    /// `image/bmp`, and on these handsets `image/sis` too. Only the bitmap is
+    /// decoded here. SIS is the handset's own codec, which nothing this
+    /// runtime has carries (the LGT firmware's `sislib` only dispatches to a
+    /// plug-in it does not include), so a SIS picture is drawn as nothing, at
+    /// its own size.
+    async fn load_image(&self, core: &mut ArmCore) -> Result<u32> {
+        let [_, name, number] = params(core)?;
+        let name = String::from_utf8_lossy(&read_string(core, name)?).to_string();
+
+        let Some(file) = self.resource_file(&name).await else {
+            return Ok(0);
+        };
+        let Some(item) = file.item(RESOURCE_IMAGE, number as u16) else {
+            tracing::debug!("BREW {name} carries no picture {number}");
+            return Ok(0);
+        };
+
+        let header = item.get(..2).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]) as usize);
+        let (Some(kind), Some(data)) = (item.get(2..header), item.get(header..)) else {
+            return Ok(0);
+        };
+        let kind = String::from_utf8_lossy(kind.split(|&x| x == 0).next().unwrap_or_default()).to_string();
+        let (width, height, pixels) = match kind.as_str() {
+            "image/bmp" => match bitmap::decode(data) {
+                Ok(decoded) => (
+                    decoded.width(),
+                    decoded.height(),
+                    decoded.colors().into_iter().map(Rgb565Pixel::from_color).collect(),
+                ),
+                Err(error) => {
+                    tracing::warn!("BREW {name} picture {number}: {error}");
+                    return Ok(0);
+                }
+            },
+            // The size is in the picture's header, and a picture of that size
+            // with nothing in it keeps the title going where none stopped it:
+            // every one of them draws through what it loaded without asking.
+            "image/sis" => match sis_size(data) {
+                Some((width, height)) => {
+                    tracing::warn!("BREW {name} picture {number} is SIS, {width}x{height}, which is not decoded; drawn as nothing");
+                    (width, height, vec![TRANSPARENT_565; (width * height) as usize])
+                }
+                None => return Ok(0),
+            },
+            _ => {
+                tracing::warn!("BREW {name} picture {number} is {kind}, which is not decoded");
+                return Ok(0);
+            }
+        };
+
+        let table = match self.state.lock().picture_table {
+            0 => None,
+            table => Some(table),
+        };
+        let table = match table {
+            Some(table) => table,
+            None => {
+                let table = self.add_surface(core, Surface::Picture)?;
+                self.state.lock().picture_table = table;
+                table
+            }
+        };
+        let object = self.allocate(core, 8)?;
+        write_generic(core, object, table)?;
+
+        self.state.lock().pictures.insert(
+            object,
+            Picture {
+                pixels: VecImageBuffer::<Rgb565Pixel>::from_raw(width, height, pixels),
+                frame_width: width,
+                offset: (0, 0),
+                size: None,
+            },
+        );
+
+        Ok(object)
+    }
+
+    /// Frame `frame` of a picture, at `x`, `y`, keyed on magenta.
+    fn draw_picture(&self, object: u32, frame: u32, x: i32, y: i32) -> Result<u32> {
+        let mut state = self.state.lock();
+        let (width, height) = (state.width, state.height);
+        let State { pictures, screen, .. } = &mut *state;
+        let Some(picture) = pictures.get(&object) else {
+            return Ok(0);
+        };
+
+        let frame_width = picture.frame_width.clamp(1, picture.pixels.width());
+        let (draw_width, draw_height) = picture.size.unwrap_or((frame_width, picture.pixels.height()));
+        let source_x = picture.offset.0 + (frame * frame_width) as i32;
+        let source_y = picture.offset.1;
+
+        screen.draw_with_color_key(
+            x,
+            y,
+            draw_width,
+            draw_height,
+            &picture.pixels,
+            source_x,
+            source_y,
+            full_clip(width, height),
+            TRANSPARENT_565,
+        );
+        state.dirty = true;
+
+        Ok(1)
+    }
+
+    /// `IIMAGE_GetInfo(image, info)`: an `AEEImageInfo` - width, height,
+    /// colours, animated, frame width.
+    fn picture_information(&self, core: &mut ArmCore) -> Result<u32> {
+        let [object, info] = params(core)?;
+        let record = {
+            let state = self.state.lock();
+            let Some(picture) = state.pictures.get(&object) else {
+                return Ok(0);
+            };
+            let mut record = [0u8; IMAGE_INFO_SIZE];
+            record[0..2].copy_from_slice(&(picture.pixels.width() as u16).to_le_bytes());
+            record[2..4].copy_from_slice(&(picture.pixels.height() as u16).to_le_bytes());
+            record[4..6].copy_from_slice(&256u16.to_le_bytes());
+            record[8..10].copy_from_slice(&(picture.frame_width as u16).to_le_bytes());
+            record
+        };
+        if info != 0 {
+            core.write_bytes(info, &record)?;
+        }
+
+        Ok(0)
+    }
+
+    /// The resource file `name`, parsed once and kept.
+    async fn resource_file(&self, name: &str) -> Option<Arc<ResourceFile>> {
+        if let Some(cached) = self.state.lock().resources.get(name).cloned() {
+            return cached;
+        }
+
+        let file = match self.contents(name).await {
+            Some(data) => match ResourceFile::parse(data) {
+                Ok(file) => Some(Arc::new(file)),
+                Err(error) => {
+                    tracing::warn!("BREW {name} is not a resource file: {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        self.state.lock().resources.insert(name.to_string(), file.clone());
+
+        file
     }
 
     /// `loadResource(shell, file, number, kind)`: an item out of a resource
