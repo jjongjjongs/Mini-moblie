@@ -1425,6 +1425,29 @@ fn wide_to_text(core: &mut ArmCore) -> Result<u32> {
     Ok(destination)
 }
 
+/// A string resource's text, in the handset's own encoding.
+///
+/// The item opens with a mark of what follows: `FE FE` the handset's text as
+/// it is, `FF FE` UTF-16, little-endian, which is what the resource compiler
+/// writes for Unicode. MR2004 labels its menu in the second, and read as the
+/// first, the mark became a character and the zero after `Q` ended the line:
+/// Quick Race, Help and Ranking came out as Q, H and R.
+fn string_resource_text(item: &[u8]) -> Vec<u8> {
+    if let Some(units) = item.strip_prefix(&[0xff, 0xfe]) {
+        let units: Vec<u16> = units
+            .chunks_exact(2)
+            .map(|x| u16::from_le_bytes([x[0], x[1]]))
+            .take_while(|x| *x != 0)
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+
+        return encoding_rs::EUC_KR.encode(&text).0.into_owned();
+    }
+
+    let text = item.strip_prefix(&[0xfe, 0xfe]).unwrap_or(item);
+    text.split(|x| *x == 0).next().unwrap_or_default().to_vec()
+}
+
 /// The handset's text as the wide text `size` bytes hold, its wide null
 /// included: a syllable's two bytes as one unit and a single-byte character
 /// with a zero beside it.
@@ -2532,9 +2555,9 @@ impl Brew {
     /// `LoadResString(file, number, buffer, size)`: a string resource, as
     /// wide text, and the bytes it took without its null.
     ///
-    /// The item is the handset's text behind a `FE FE` mark. KBO실황야구2004
-    /// labels its menu's buttons from these - 경기시작, 팀관리, 환경설정 - and
-    /// drew them empty while the slot went unanswered.
+    /// KBO실황야구2004 labels its menu's buttons from these - 경기시작, 팀관리,
+    /// 환경설정 - and drew them empty while the slot went unanswered. What the
+    /// item holds is read by [`string_resource_text`].
     async fn load_string(&self, core: &mut ArmCore) -> Result<u32> {
         let [_, name, number, buffer] = params(core)?;
         let size = core.read_param(4)?;
@@ -2550,9 +2573,8 @@ impl Brew {
             return Ok(0);
         };
 
-        let text = item.strip_prefix(&[0xfe, 0xfe]).unwrap_or(item);
-        let text = text.split(|x| *x == 0).next().unwrap_or_default();
-        let wide = wide_text(text, size);
+        let text = string_resource_text(item);
+        let wide = wide_text(&text, size);
         core.write_bytes(buffer, &wide)?;
 
         Ok(wide.len() as u32 - 2)
@@ -2887,4 +2909,23 @@ pub fn key_code(key: wie_backend::KeyCode) -> Option<u32> {
         KeyCode::HASH => POUND,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::string_resource_text;
+
+    #[test]
+    fn a_unicode_string_resource_is_read_whole() {
+        let item = [0xff, 0xfe, b'Q', 0, b'u', 0, b'i', 0, b'c', 0, b'k', 0];
+
+        assert_eq!(string_resource_text(&item), b"Quick");
+    }
+
+    #[test]
+    fn a_handset_string_resource_is_read_as_it_is() {
+        let item = [0xfe, 0xfe, 0xb0, 0xe6, 0xb1, 0xe2, 0];
+
+        assert_eq!(string_resource_text(&item), [0xb0, 0xe6, 0xb1, 0xe2]);
+    }
 }
