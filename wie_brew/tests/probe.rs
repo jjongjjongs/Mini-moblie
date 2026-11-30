@@ -3,6 +3,8 @@
 //! - `WIE_BREW_ZIP`  - path to the `.zip` archive (msd+jar+...). Unset -> no-op.
 //! - `WIE_TICKS`    - how many ticks to run (default 4000).
 //! - `WIE_LAST_PPM` - when set, the last painted frame is written here as a PPM.
+//! - `WIE_WATCH`    - branch traces and write watches, as `wie_backend::probe::set_watches`
+//!   reads them (`pc:10ee6e/2000,w:40100000`).
 
 use std::sync::{
     Arc, Mutex,
@@ -131,6 +133,10 @@ fn brew_probe() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .try_init();
+
+    if let Ok(spec) = std::env::var("WIE_WATCH") {
+        wie_backend::probe::set_watches(&spec).expect("WIE_WATCH");
+    }
 
     let ticks_limit: u32 = std::env::var("WIE_TICKS").ok().and_then(|x| x.parse().ok()).unwrap_or(4000);
     let archive = std::fs::read(&path).expect("read archive");

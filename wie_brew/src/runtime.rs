@@ -72,6 +72,8 @@ const SLOT_STRING_JOIN: u32 = 0x0c;
 const SLOT_STRING_COMPARE: u32 = 0x10;
 const SLOT_STRING_SIZE: u32 = 0x14;
 const SLOT_FORMAT: u32 = 0x20;
+/// `WSTRLEN`: wide text's length in units.
+const SLOT_WIDE_LENGTH: u32 = 0x30;
 const SLOT_CREATE_OBJECT: u32 = 0x64;
 const SLOT_ALLOCATE: u32 = 0x68;
 const SLOT_FREE: u32 = 0x6c;
@@ -100,6 +102,8 @@ const SHELL_CLOSE_APPLET: u32 = 0x18;
 const SHELL_ACTIVE_APPLET: u32 = 0x20;
 const SHELL_SCHEDULE: u32 = 0x2c;
 const SHELL_CANCEL_TIMER: u32 = 0x30;
+/// `LoadResString(file, number, buffer, size)`.
+const SHELL_LOAD_STRING: u32 = 0x44;
 const SHELL_LOAD_RESOURCE: u32 = 0x48;
 const SHELL_FREE_RESOURCE: u32 = 0x50;
 const SHELL_POST_EVENT: u32 = 0x54;
@@ -122,6 +126,8 @@ const PICTURE_SIZE: u32 = 5;
 
 /// The resource kind pictures are kept under.
 const RESOURCE_IMAGE: u16 = 6;
+/// The kind a string resource is filed under.
+const RESOURCE_STRING: u16 = 1;
 
 // The interfaces, by the number the module queries.
 const INTERFACE_DISPLAY: u32 = 0x100_1001;
@@ -132,6 +138,13 @@ const INTERFACE_SOUND: u32 = 0x100_2000;
 const INTERFACE_GRAPHICS: u32 = 0x100_2001;
 const INTERFACE_CERTIFICATE: u32 = 0x103_028a;
 const INTERFACE_HANDSET: u32 = 0x180_00fe;
+/// `IMemAStream`: a stream read out of a block of the title's own. Each one is
+/// an object of its own, as the title may read two at once.
+///
+/// KBO프로야구 reads each of its packed files whole, skips its 32-byte header
+/// and hands the rest to one with `Set`, then reads its records out two bytes
+/// at a time.
+const INTERFACE_MEMORY_STREAM: u32 = 0x100_100c;
 /// `INetMgr`. 한쿠아 큰화 creates it while it starts, opens a socket and
 /// gives up its start-up when that answer is null; it only ever sets the
 /// socket up and releases it.
@@ -193,6 +206,13 @@ const GRAPHICS_LINE: u32 = 0x54;
 /// `AEEClip`'s shape: a rectangle, its x, y, width and height from byte 4.
 const CLIP_RECTANGLE: u8 = 1;
 const GRAPHICS_RECTANGLE: u32 = 0x58;
+
+// `IAStream`'s methods, then `IMemAStream`'s own.
+const STREAM_READABLE: u32 = 0x08;
+const STREAM_READ: u32 = 0x0c;
+const STREAM_CANCEL: u32 = 0x10;
+const STREAM_SET: u32 = 0x14;
+const STREAM_SET_EX: u32 = 0x18;
 
 const MEMORY_FITS: u32 = 0x18;
 /// `IHEAP_GetMemStats`: the bytes the title has allocated.
@@ -321,6 +341,15 @@ struct Connection {
     readable: Option<(u32, u32)>,
 }
 
+/// What an `IMemAStream` reads: the title's block, how much of it, and how far
+/// in the next read starts.
+#[derive(Default)]
+struct MemoryStream {
+    buffer: u32,
+    size: u32,
+    position: u32,
+}
+
 struct KeptImage {
     data: u32,
     /// The bitmap the title handed over, which it was told is the picture
@@ -348,6 +377,8 @@ struct Picture {
 struct State {
     surfaces: Vec<(Surface, u32)>,
     pictures: BTreeMap<u32, Picture>,
+    streams: BTreeMap<u32, MemoryStream>,
+    stream_table: u32,
     picture_table: u32,
     interfaces: BTreeMap<u32, u32>,
     blocks: BTreeMap<u32, u32>,
@@ -414,6 +445,8 @@ impl Brew {
             system: system.clone(),
             state: Arc::new(Mutex::new(State {
                 pictures: BTreeMap::new(),
+                streams: BTreeMap::new(),
+                stream_table: 0,
                 picture_table: 0,
                 surfaces: Vec::new(),
                 interfaces: BTreeMap::new(),
@@ -760,6 +793,14 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
         (Surface::Platform, SLOT_BOUNDED_STRING_COMPARE) => bounded_string_compare(core),
         (Surface::Platform, SLOT_STRING_SIZE) => Ok(read_string(core, core.read_param(0)?)?.len() as u32),
         (Surface::Platform, SLOT_FORMAT) => format(core),
+        (Surface::Platform, SLOT_WIDE_LENGTH) => {
+            let address = core.read_param(0)?;
+            if address == 0 {
+                Ok(0)
+            } else {
+                Ok(wide_units(core, address, -1)?.len() as u32)
+            }
+        }
         (Surface::Platform, SLOT_COMPARE) => memory_compare(core),
         (Surface::Platform, SLOT_TEXT_TO_WIDE) => text_to_wide(core),
         (Surface::Platform, SLOT_ALLOCATE) => brew.allocate(core, core.read_param(0)?),
@@ -807,7 +848,36 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
             }
         }
 
-        (_, OBJECT_ADD_REF | OBJECT_RELEASE) if surface != Surface::File => Ok(1),
+        // `Release` answers the references left, and nothing here is ever
+        // shared, so none are. KBO프로야구 releases its file manager in a loop
+        // until that says zero, and with every answer one it never got past
+        // its start. Files and pictures keep their own, below.
+        (Surface::Interface(INTERFACE_MEMORY_STREAM), OBJECT_RELEASE) => {
+            let object = core.read_param(0)?;
+            if brew.state.lock().streams.remove(&object).is_some() {
+                brew.free(core, object)?;
+            }
+            Ok(0)
+        }
+        (Surface::Interface(INTERFACE_MEMORY_STREAM), STREAM_SET | STREAM_SET_EX) => {
+            // `Set(buffer, size, offset, system)`: the stream starts `offset`
+            // bytes in. `SetEx` takes a callback to free the block with where
+            // `Set` takes the flag; neither is called here.
+            let [object, buffer, size, offset] = params(core)?;
+            if let Some(stream) = brew.state.lock().streams.get_mut(&object) {
+                *stream = MemoryStream {
+                    buffer,
+                    size,
+                    position: offset.min(size),
+                };
+            }
+            Ok(0)
+        }
+        (Surface::Interface(INTERFACE_MEMORY_STREAM), STREAM_READ) => brew.read_stream(core),
+        // Everything is in memory, so there is never anything to wait for.
+        (Surface::Interface(INTERFACE_MEMORY_STREAM), STREAM_READABLE | STREAM_CANCEL) => Ok(0),
+        (_, OBJECT_ADD_REF) if !matches!(surface, Surface::File | Surface::Picture) => Ok(1),
+        (_, OBJECT_RELEASE) if !matches!(surface, Surface::File | Surface::Picture) => Ok(0),
         (Surface::Shell, OBJECT_QUERY_INTERFACE) => brew.query_interface(core),
         (Surface::Shell, SHELL_DISPLAY_INFO) => brew.display_info(core),
         // `ISHELL_CloseApplet`, which is what the title's 게임종료 calls. The
@@ -856,6 +926,7 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
             }
             Ok(1)
         }
+        (Surface::Shell, SHELL_LOAD_STRING) => brew.load_string(core).await,
         (Surface::Shell, SHELL_LOAD_RESOURCE) => brew.load_resource(core).await,
         (Surface::Shell, SHELL_LOAD_IMAGE) => brew.load_image(core).await,
         (Surface::Picture, PICTURE_ADD_REFERENCE) => Ok(1),
@@ -1163,7 +1234,16 @@ fn text_to_wide(core: &mut ArmCore) -> Result<u32> {
     let mut text = read_string(core, source)?;
     text.truncate(length as usize);
 
-    let room = (size as usize - 2) & !1;
+    core.write_bytes(destination, &wide_text(&text, size))?;
+
+    Ok(destination)
+}
+
+/// The handset's text as the wide text `size` bytes hold, its wide null
+/// included: a syllable's two bytes as one unit and a single-byte character
+/// with a zero beside it.
+fn wide_text(text: &[u8], size: u32) -> Vec<u8> {
+    let room = (size as usize).saturating_sub(2) & !1;
     let mut wide = Vec::with_capacity(text.len() * 2 + 2);
     let mut bytes = text.iter().copied();
     while let Some(byte) = bytes.next() {
@@ -1177,9 +1257,8 @@ fn text_to_wide(core: &mut ArmCore) -> Result<u32> {
         wide.extend_from_slice(&unit);
     }
     wide.extend_from_slice(&[0, 0]);
-    core.write_bytes(destination, &wide)?;
 
-    Ok(destination)
+    wide
 }
 
 /// Up to `count` 16-bit units of wide text, or up to its wide null when
@@ -1421,10 +1500,60 @@ impl Brew {
     fn query_interface(&self, core: &mut ArmCore) -> Result<u32> {
         let [_, identifier, out] = params(core)?;
 
-        let object = self.interface_object(core, identifier)?;
+        let object = if identifier == INTERFACE_MEMORY_STREAM {
+            self.memory_stream(core)?
+        } else {
+            self.interface_object(core, identifier)?
+        };
         write_generic(core, out, object)?;
 
         Ok(0)
+    }
+
+    /// A fresh `IMemAStream`, sharing the one table every stream has.
+    fn memory_stream(&self, core: &mut ArmCore) -> Result<u32> {
+        let table = match self.state.lock().stream_table {
+            0 => None,
+            table => Some(table),
+        };
+        let table = match table {
+            Some(table) => table,
+            None => {
+                let table = self.add_surface(core, Surface::Interface(INTERFACE_MEMORY_STREAM))?;
+                self.state.lock().stream_table = table;
+                table
+            }
+        };
+
+        let object = self.allocate(core, 8)?;
+        write_generic(core, object, table)?;
+        self.state.lock().streams.insert(object, MemoryStream::default());
+
+        Ok(object)
+    }
+
+    /// `Read(buffer, count)`: what is left of the block, up to `count`, and
+    /// zero once it is all read.
+    fn read_stream(&self, core: &mut ArmCore) -> Result<u32> {
+        let [object, buffer, count] = params(core)?;
+        let (from, length) = {
+            let mut state = self.state.lock();
+            let Some(stream) = state.streams.get_mut(&object) else {
+                return Ok(0);
+            };
+            let length = count.min(stream.size.saturating_sub(stream.position));
+            let from = stream.buffer + stream.position;
+            stream.position += length;
+            (from, length)
+        };
+        if length == 0 {
+            return Ok(0);
+        }
+
+        let data = read_bytes(core, from, length)?;
+        core.write_bytes(buffer, &data)?;
+
+        Ok(length)
     }
 
     /// The one object answering for `identifier`, made on the first ask.
@@ -2126,30 +2255,42 @@ impl Brew {
         file
     }
 
+    /// `LoadResString(file, number, buffer, size)`: a string resource, as
+    /// wide text, and the bytes it took without its null.
+    ///
+    /// The item is the handset's text behind a `FE FE` mark. KBO실황야구2004
+    /// labels its menu's buttons from these - 경기시작, 팀관리, 환경설정 - and
+    /// drew them empty while the slot went unanswered.
+    async fn load_string(&self, core: &mut ArmCore) -> Result<u32> {
+        let [_, name, number, buffer] = params(core)?;
+        let size = core.read_param(4)?;
+        if buffer == 0 || size < 2 {
+            return Ok(0);
+        }
+
+        let name = String::from_utf8_lossy(&read_string(core, name)?).to_string();
+        let Some(file) = self.resource_file(&name).await else {
+            return Ok(0);
+        };
+        let Some(item) = file.item(RESOURCE_STRING, number as u16) else {
+            return Ok(0);
+        };
+
+        let text = item.strip_prefix(&[0xfe, 0xfe]).unwrap_or(item);
+        let text = text.split(|x| *x == 0).next().unwrap_or_default();
+        let wide = wide_text(text, size);
+        core.write_bytes(buffer, &wide)?;
+
+        Ok(wide.len() as u32 - 2)
+    }
+
     /// `loadResource(shell, file, number, kind)`: an item out of a resource
     /// file, copied into a block of its own.
     async fn load_resource(&self, core: &mut ArmCore) -> Result<u32> {
         let [_, name, number, kind] = params(core)?;
         let name = String::from_utf8_lossy(&read_string(core, name)?).to_string();
 
-        let cached = self.state.lock().resources.get(&name).cloned();
-        let file = match cached {
-            Some(file) => file,
-            None => {
-                let file = match self.contents(&name).await {
-                    Some(data) => match ResourceFile::parse(data) {
-                        Ok(file) => Some(Arc::new(file)),
-                        Err(error) => {
-                            tracing::warn!("BREW {name} is not a resource file: {error}");
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                self.state.lock().resources.insert(name.clone(), file.clone());
-                file
-            }
-        };
+        let file = self.resource_file(&name).await;
 
         let Some(item) = file.as_ref().and_then(|file| file.item(kind as u16, number as u16)) else {
             tracing::debug!("BREW {name} carries no resource {number} of kind {kind}");

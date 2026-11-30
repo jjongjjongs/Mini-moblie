@@ -27,6 +27,11 @@ const SMALLER_PANELS: &[(u32, (u32, u32))] = &[
     (4681, (120, 146)),
     // 이카리아EX Ep2: a 120x146 back buffer, blitted from the top-left.
     (8312, (120, 146)),
+    // 테일즈오브레인: a 120-wide map, its status line and a message box under
+    // it, laid out from the bottom of the panel. At 176x220 the map hung in
+    // the bottom-left corner; at 120x146 the message box covered the status
+    // line. 120x160 is the one size where all three meet edge to edge.
+    (4867, (120, 160)),
 ];
 
 /// The licence file a title binds to the handset it was bought on.
