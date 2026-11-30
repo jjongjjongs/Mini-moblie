@@ -6,7 +6,7 @@ mod fields;
 
 use wie_jvm_support::WieJavaClassProto;
 
-pub fn get_protos() -> [WieJavaClassProto; 47] {
+pub fn get_protos() -> [WieJavaClassProto; 48] {
     [
         classes::mmpp::media::BackLight::as_proto(),
         classes::mmpp::media::MediaPlayer::as_proto(),
@@ -33,6 +33,7 @@ pub fn get_protos() -> [WieJavaClassProto; 47] {
         classes::javax::microedition::lcdui::Graphics::as_proto(),
         classes::javax::microedition::lcdui::Image::as_proto(),
         classes::javax::microedition::lcdui::Item::as_proto(),
+        classes::javax::microedition::lcdui::List::as_proto(),
         classes::javax::microedition::lcdui::Screen::as_proto(),
         classes::javax::microedition::lcdui::TextBox::as_proto(),
         classes::javax::microedition::lcdui::game::GameCanvas::as_proto(),

@@ -99,6 +99,8 @@ impl Graphics {
                 JavaMethodProto::new("setPaintMode", "()V", Self::set_paint_mode, Default::default()),
                 JavaMethodProto::new("getFont", "()Ljavax/microedition/lcdui/Font;", Self::get_font, Default::default()),
                 JavaMethodProto::new("setColor", "(I)V", Self::set_color, Default::default()),
+                JavaMethodProto::new("setStrokeStyle", "(I)V", Self::set_stroke_style, Default::default()),
+                JavaMethodProto::new("getStrokeStyle", "()I", Self::get_stroke_style, Default::default()),
                 JavaMethodProto::new("setColor", "(III)V", Self::set_color_by_rgb, Default::default()),
                 JavaMethodProto::new("setFont", "(Ljavax/microedition/lcdui/Font;)V", Self::set_font, Default::default()),
                 JavaMethodProto::new("fillRect", "(IIII)V", Self::fill_rect, Default::default()),
@@ -157,6 +159,7 @@ impl Graphics {
                 // LG GraphicsX.setAlpha level, 0-255 (255 opaque). Only the LG
                 // extension writes it; every other title leaves it opaque.
                 JavaFieldProto::new("__wieAlpha", "I", Default::default()),
+                JavaFieldProto::new("__wieStrokeStyle", "I", Default::default()),
             ],
             access_flags: Default::default(),
         }
@@ -211,6 +214,24 @@ impl Graphics {
         tracing::debug!("javax.microedition.lcdui.Graphics::getFont({this:?})");
 
         jvm.get_field(&this, "font", "Ljavax/microedition/lcdui/Font;").await
+    }
+
+    /// `SOLID` (0) or `DOTTED` (1). Kept for `getStrokeStyle`; lines are
+    /// drawn solid either way. The SKT title 0078034214 sets it
+    /// before its frames and stopped on the missing method.
+    async fn set_stroke_style(jvm: &Jvm, _: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, style: i32) -> JvmResult<()> {
+        tracing::debug!("javax.microedition.lcdui.Graphics::setStrokeStyle({this:?}, {style})");
+
+        if style != 0 && style != 1 {
+            return Err(jvm.exception("java/lang/IllegalArgumentException", "stroke style").await);
+        }
+        jvm.put_field(&mut this, "__wieStrokeStyle", "I", style).await
+    }
+
+    async fn get_stroke_style(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
+        tracing::debug!("javax.microedition.lcdui.Graphics::getStrokeStyle({this:?})");
+
+        jvm.get_field(&this, "__wieStrokeStyle", "I").await
     }
 
     async fn set_color(jvm: &Jvm, _: &mut WieJvmContext, mut this: ClassInstanceRef<Self>, rgb: i32) -> JvmResult<()> {

@@ -44,6 +44,8 @@ impl Canvas {
                 JavaMethodProto::new("isDoubleBuffered", "()Z", Self::is_double_buffered, Default::default()),
                 JavaMethodProto::new("getWidth", "()I", Self::get_width, Default::default()),
                 JavaMethodProto::new("getHeight", "()I", Self::get_height, Default::default()),
+                JavaMethodProto::new("showNotify", "()V", Self::show_notify, Default::default()),
+                JavaMethodProto::new("hideNotify", "()V", Self::hide_notify, Default::default()),
                 // wie private methods
                 JavaMethodProto::new("handleKeyEvent", "(II)V", Self::handle_key_event, Default::default()),
                 JavaMethodProto::new("handlePointerEvent", "(III)V", Self::handle_pointer_event, Default::default()),
@@ -97,6 +99,24 @@ impl Canvas {
         tracing::debug!("javax.microedition.lcdui.Canvas::getHeight({this:?})");
 
         jvm.invoke_special(&this, "javax/microedition/lcdui/Displayable", "getHeight", "()I", ())
+            .await
+    }
+
+    /// MIDP declares these on `Canvas` itself, and a title's own override that
+    /// calls `super.showNotify()` names `Canvas` as where to find it.
+    /// 0090650627 and 0068397107 (SKT) stopped on the first paint with no
+    /// such method; what `Displayable` does - nothing - is what is done.
+    async fn show_notify(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<()> {
+        tracing::debug!("javax.microedition.lcdui.Canvas::showNotify({this:?})");
+
+        jvm.invoke_special(&this, "javax/microedition/lcdui/Displayable", "showNotify", "()V", ())
+            .await
+    }
+
+    async fn hide_notify(jvm: &Jvm, _: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<()> {
+        tracing::debug!("javax.microedition.lcdui.Canvas::hideNotify({this:?})");
+
+        jvm.invoke_special(&this, "javax/microedition/lcdui/Displayable", "hideNotify", "()V", ())
             .await
     }
 

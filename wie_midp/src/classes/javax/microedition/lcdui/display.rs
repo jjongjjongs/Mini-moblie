@@ -68,6 +68,9 @@ impl Display {
                 JavaMethodProto::new("getHeight", "()I", Self::get_height, Default::default()),
                 JavaMethodProto::new("callSerially", "(Ljava/lang/Runnable;)V", Self::call_serially, Default::default()),
                 JavaMethodProto::new("vibrate", "(I)Z", Self::vibrate, Default::default()),
+                JavaMethodProto::new("isColor", "()Z", Self::is_color, Default::default()),
+                JavaMethodProto::new("numColors", "()I", Self::num_colors, Default::default()),
+                JavaMethodProto::new("numAlphaLevels", "()I", Self::num_alpha_levels, Default::default()),
                 JavaMethodProto::new(
                     "getDisplay",
                     "(Ljavax/microedition/midlet/MIDlet;)Ljavax/microedition/lcdui/Display;",
@@ -248,6 +251,28 @@ impl Display {
         context.system().platform().vibrate(duration.max(0) as u64, 100);
 
         Ok(true)
+    }
+
+    /// The handsets these titles ran on were colour, 65,536 colours (RGB565)
+    /// with a full alpha channel for images. 0068397107 (SKT, an IrisXlet)
+    /// asks `numColors` first thing in `startApp` and stopped on the missing
+    /// method.
+    async fn is_color(_jvm: &Jvm, _context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<bool> {
+        tracing::debug!("javax.microedition.lcdui.Display::isColor({this:?})");
+
+        Ok(true)
+    }
+
+    async fn num_colors(_jvm: &Jvm, _context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
+        tracing::debug!("javax.microedition.lcdui.Display::numColors({this:?})");
+
+        Ok(65536)
+    }
+
+    async fn num_alpha_levels(_jvm: &Jvm, _context: &mut WieJvmContext, this: ClassInstanceRef<Self>) -> JvmResult<i32> {
+        tracing::debug!("javax.microedition.lcdui.Display::numAlphaLevels({this:?})");
+
+        Ok(256)
     }
 
     async fn repaint(
