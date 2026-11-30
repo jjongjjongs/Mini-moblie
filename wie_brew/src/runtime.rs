@@ -1740,7 +1740,11 @@ impl Brew {
 
         let object = if identifier == INTERFACE_MEMORY_STREAM {
             self.memory_stream(core)?
-        } else if identifier == CLASS_BITMAP_VIEWER {
+        } else if identifier == CLASS_BITMAP_VIEWER || identifier == CLASS_IMAGE {
+            // 떡먹는용만이 asks for the image class itself by number rather than
+            // through `GetHandler`, then feeds it a stream the same way: made a
+            // plain interface, every picture it drew went to slots nothing
+            // answered, and its screen was its background colour and no more.
             self.new_picture(core, 0, 0, Vec::new())?
         } else {
             self.interface_object(core, identifier)?
