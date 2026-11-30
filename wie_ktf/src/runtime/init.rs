@@ -554,7 +554,7 @@ const VM_CONTEXT_POOL: u32 = 0x40;
 /// ```text
 /// stm r2!, {r0, r1, r3}   ; +0x00 method, +0x04 receiver, +0x08 the outer try
 /// movs r0, #0
-/// stm r2!, {r0}           ; +0x0c what it caught, for the catch block to read
+/// stm r2!, {r0}           ; +0x0c cleared
 /// ldr r1, [r4, #0x30]
 /// mov r3, sp
 /// stm r2!, {r0, r1, r3}   ; +0x10 label, +0x14 the saved word, +0x18 sp
@@ -568,12 +568,22 @@ const VM_CONTEXT_POOL: u32 = 0x40;
 /// str r3, [r2, #4]        ; +0x3c sl - and +0x38 is left as it was
 /// ```
 ///
+/// `+0x38` is the word the prologue leaves alone because it is the catch
+/// block's to read: what was thrown. 스틸암즈 opens its first-run save in
+/// `ArmsMD.startApp`, and the catch block for the missing file starts
+/// `ldr r5, [sp, #0x40]` - its record is at `sp + 8` - and hands that on as
+/// the exception. With the throw written only to `+0x0c`, the block read the
+/// zero there, called through it, and the game died of a
+/// `NullPointerException` in its own `catch` before a frame was drawn.
+/// `+0x0c` is written too, as it was before, since it is the prologue's to
+/// clear and nothing has been seen to read it.
+///
 /// The label at `+0x10` is the one word the method keeps writing as it runs:
 /// every protected region starts by storing its own number there, which is
 /// what says where a throw came from.
 const TRY_METHOD: u32 = 0x00;
 const TRY_OUTER: u32 = 0x08;
-const TRY_EXCEPTION: u32 = 0x0c;
+const TRY_CLEARED: u32 = 0x0c;
 const TRY_LABEL: u32 = 0x10;
 const TRY_SAVED: u32 = 0x14;
 const TRY_SP: u32 = 0x18;
@@ -581,6 +591,7 @@ const TRY_RESUME: u32 = 0x1c;
 const TRY_R4: u32 = 0x20;
 const TRY_R8: u32 = 0x30;
 const TRY_SB: u32 = 0x34;
+const TRY_EXCEPTION: u32 = 0x38;
 const TRY_SL: u32 = 0x3c;
 
 /// How far out a throw looks for a catch before the chain is called corrupt
@@ -795,6 +806,7 @@ pub(crate) async fn module_unwind(core: &mut ArmCore, jvm: &Jvm, exception: &dyn
             // it was, a throw from inside the catch block matches the entry
             // the block belongs to and jumps to its own first instruction
             // again, for as long as the run lasts.
+            write_generic(core, record + TRY_CLEARED, exception_raw)?;
             write_generic(core, record + TRY_EXCEPTION, exception_raw)?;
             write_generic(core, record + TRY_LABEL, target)?;
 
@@ -835,7 +847,7 @@ async fn module_exception(core: &mut ArmCore, jvm: &Jvm, exception_raw: u32) -> 
 /// from the call the frame was interrupted in, with the target in `r0`.
 ///
 /// `fp` is not restored because it never moves: it is the module's context.
-/// Neither is `+0x38` of the record, which the prologue does not write.
+/// Neither is `+0x38` of the record, which holds the exception, not a register.
 fn module_restore_frame(core: &mut ArmCore, record: u32) -> Result<()> {
     let mut registers = core.save_context();
 
