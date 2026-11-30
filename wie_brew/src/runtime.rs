@@ -86,6 +86,7 @@ const SLOT_CURRENT_APPLICATION: u32 = 0xc0;
 const SLOT_BOUNDED_COPY: u32 = 0xc8;
 const SLOT_TEXT_TO_WIDE: u32 = 0xe4;
 const SLOT_COMPARE: u32 = 0xcc;
+const SLOT_STRING_COMPARE_IGNORING_CASE: u32 = 0xd0;
 const SLOT_BOUNDED_STRING_COMPARE: u32 = 0xdc;
 
 // Every object's first three methods.
@@ -314,6 +315,10 @@ struct Connection {
 
 struct KeptImage {
     data: u32,
+    /// The bitmap the title handed over, which it was told is the picture
+    /// itself, and what it held when it was last converted.
+    source: u32,
+    source_bytes: Vec<u8>,
     bytes: Vec<u8>,
 }
 
@@ -743,6 +748,7 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
         (Surface::Platform, SLOT_STRING_COPY) => string_copy(core),
         (Surface::Platform, SLOT_STRING_JOIN) => string_join(core),
         (Surface::Platform, SLOT_STRING_COMPARE) => string_compare(core),
+        (Surface::Platform, SLOT_STRING_COMPARE_IGNORING_CASE) => string_compare_ignoring_case(core),
         (Surface::Platform, SLOT_BOUNDED_STRING_COMPARE) => bounded_string_compare(core),
         (Surface::Platform, SLOT_STRING_SIZE) => Ok(read_string(core, core.read_param(0)?)?.len() as u32),
         (Surface::Platform, SLOT_FORMAT) => format(core),
@@ -1104,6 +1110,24 @@ fn string_compare(core: &mut ArmCore) -> Result<u32> {
     let [first, second] = params(core)?;
     let left = read_string(core, first)?;
     let right = read_string(core, second)?;
+
+    Ok(match left.cmp(&right) {
+        core::cmp::Ordering::Less => u32::MAX,
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Greater => 1,
+    })
+}
+
+/// `STRICMP`: the same comparison with ASCII letters taken as one case.
+///
+/// 이카리아EX Ep2 finds its scenes in a table of 28-byte records by name with
+/// it, from two places, and treats zero as the match - the slot answered
+/// nothing, so every lookup came back with whatever the last call left in
+/// `r0` and the scene it loaded was an allocation of four gigabytes.
+fn string_compare_ignoring_case(core: &mut ArmCore) -> Result<u32> {
+    let [first, second] = params(core)?;
+    let left = read_string(core, first)?.to_ascii_lowercase();
+    let right = read_string(core, second)?.to_ascii_lowercase();
 
     Ok(match left.cmp(&right) {
         core::cmp::Ordering::Less => u32::MAX,
@@ -1678,23 +1702,67 @@ impl Brew {
         Ok(1)
     }
 
-    /// The bitmap an image was made from stays the title's to reach through
-    /// the image's first word; what it writes there is converted again.
+    /// The bitmap an image was made from stays the title's to reach, and what
+    /// it writes there is converted again.
+    ///
+    /// Two places are the title's. One is the copy kept here, which the
+    /// image's first word points at. The other is the bitmap the title
+    /// handed over: `createObject` says the picture was not reallocated, and on
+    /// a handset that means the picture *is* that bitmap, so a title may go
+    /// on drawing into its pixels. 이카리아EX Ep2 does - it makes its 120x146
+    /// back buffer as a 16-bit bitmap, keeps the address of its pixels, draws
+    /// every frame there and blits the picture - and with only the copy
+    /// followed, its screen stayed black for as long as it ran.
+    ///
+    /// The source is only taken while it still opens with the headers it was
+    /// made from, since a title that let it go may have reused the memory.
     fn follow_bitmap(&self, core: &mut ArmCore, object: u32) -> Result<()> {
-        let Some((data, length)) = self.state.lock().images.get(&object).map(|x| (x.data, x.bytes.len() as u32)) else {
+        let Some((data, source, length)) = self.state.lock().images.get(&object).map(|x| (x.data, x.source, x.bytes.len() as u32)) else {
             return Ok(());
         };
 
-        let current = read_bytes(core, data, length)?;
-        {
+        let kept = read_bytes(core, data, length)?;
+        let original = if source != 0 && source != data {
+            read_bytes(core, source, length).ok()
+        } else {
+            None
+        };
+
+        let (current, native) = {
             let mut state = self.state.lock();
             let Some(image) = state.images.get_mut(&object) else {
                 return Ok(());
             };
-            if image.bytes == current {
-                return Ok(());
+
+            if image.bytes != kept {
+                image.bytes = kept.clone();
+                (kept, false)
+            } else {
+                let header = bitmap::HEADER_SIZE.min(image.source_bytes.len());
+                match original {
+                    Some(original) if original[..header] == image.source_bytes[..header] && original != image.source_bytes => {
+                        image.source_bytes = original.clone();
+                        (original, true)
+                    }
+                    _ => return Ok(()),
+                }
             }
-            image.bytes = current.clone();
+        };
+
+        // The handset's own pixels are a 16-bit bitmap's, row after row from
+        // the top, whatever its header says: a title drawing into one in place
+        // writes them that way, and reading it bottom-up stood the menu on its
+        // head.
+        if native && let Some(pixels) = bitmap::native_rows(&current) {
+            let header = read_bytes(core, object, IMAGE_HEADER)?;
+            let (width, height) = bitmap::size(&current).unwrap_or_default();
+            let same_size = u16::from_le_bytes([header[IMAGE_WIDTH_FIELD], header[IMAGE_WIDTH_FIELD + 1]]) as u32 == width
+                && u16::from_le_bytes([header[IMAGE_HEIGHT_FIELD], header[IMAGE_HEIGHT_FIELD + 1]]) as u32 == height;
+            if same_size {
+                core.write_bytes(object + IMAGE_HEADER, &pixels)?;
+            }
+
+            return Ok(());
         }
 
         let Ok(decoded) = bitmap::decode(&current) else {
@@ -1844,7 +1912,15 @@ impl Brew {
             core.write_bytes(reallocated, &[0])?;
         }
 
-        self.state.lock().images.insert(object, KeptImage { data: kept, bytes });
+        self.state.lock().images.insert(
+            object,
+            KeptImage {
+                data: kept,
+                source: data,
+                source_bytes: bytes.clone(),
+                bytes,
+            },
+        );
 
         Ok(object)
     }
