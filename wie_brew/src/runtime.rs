@@ -715,10 +715,19 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
         (Surface::Platform, SLOT_MILLISECONDS | SLOT_ELAPSED) => Ok((brew.now() - brew.state.lock().started) as u32),
         (Surface::Platform, SLOT_CURRENT_APPLICATION) => {
             let application = brew.state.lock().application;
-            if application == 0 {
-                Err(WieError::FatalError("BREW module asked for its application before creating it".into()))
-            } else {
+            if application != 0 {
                 Ok(application)
+            } else {
+                // Asked while it is still being created. The applet helper
+                // compiled into the module (`AEEApplet_New`) writes the new
+                // object through the out parameter first and runs the
+                // title's own initialiser after, and that initialiser is where
+                // 떡먹는용만이 and five more titles of the same batch ask, and
+                // keep the answer. The object is already there to give.
+                match read_generic::<u32, _>(core, APPLICATION_OUT)? {
+                    0 => Err(WieError::FatalError("BREW module asked for its application before creating it".into())),
+                    creating => Ok(creating),
+                }
             }
         }
         (Surface::Platform, SLOT_CREATE_OBJECT) => brew.create_object(core),
