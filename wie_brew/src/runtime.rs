@@ -81,6 +81,11 @@ const SLOT_REALLOCATE: u32 = 0x74;
 const SLOT_INITIAL: u32 = 0x8c;
 const SLOT_ATOI: u32 = 0x90;
 const SLOT_FLOAT_OPERATION: u32 = 0x94;
+/// `(source, length, destination, size)`: wide text back into the handset's
+/// own, the reverse of [`SLOT_TEXT_TO_WIDE`].
+const SLOT_WIDE_TO_TEXT: u32 = 0xa0;
+/// `GETRAND(buffer, size)`: random bytes.
+const SLOT_RANDOM: u32 = 0xa8;
 const SLOT_MILLISECONDS: u32 = 0xac;
 const SLOT_ELAPSED: u32 = 0xb0;
 const SLOT_DESTROY_OBJECT: u32 = 0xbc;
@@ -89,6 +94,8 @@ const SLOT_BOUNDED_COPY: u32 = 0xc8;
 const SLOT_TEXT_TO_WIDE: u32 = 0xe4;
 const SLOT_COMPARE: u32 = 0xcc;
 const SLOT_STRING_COMPARE_IGNORING_CASE: u32 = 0xd0;
+/// `STRSTR(text, part)`: where `part` first turns up in `text`, or null.
+const SLOT_STRING_FIND: u32 = 0xd8;
 const SLOT_BOUNDED_STRING_COMPARE: u32 = 0xdc;
 
 // Every object's first three methods.
@@ -145,6 +152,27 @@ const INTERFACE_HANDSET: u32 = 0x180_00fe;
 /// and hands the rest to one with `Set`, then reads its records out two bytes
 /// at a time.
 const INTERFACE_MEMORY_STREAM: u32 = 0x100_100c;
+/// `ITextCtl`, the handset's text entry box.
+///
+/// 드래곤 asks for its hero's name in one: it activates the box, shows
+/// what `GetTextPtr` answers, and takes OK as the end of the entry. Nothing
+/// here can type into it, so an empty box answers [`DEFAULT_NAME`] and the
+/// game goes on with that.
+const INTERFACE_TEXT_CONTROL: u32 = 0x100_3009;
+const TEXT_HANDLE_EVENT: u32 = 0x08;
+const TEXT_SET_ACTIVE: u32 = 0x10;
+const TEXT_SET_RECTANGLE: u32 = 0x18;
+const TEXT_IS_ACTIVE: u32 = 0x14;
+const TEXT_RESET: u32 = 0x28;
+const TEXT_SET_TEXT: u32 = 0x30;
+const TEXT_GET_TEXT: u32 = 0x34;
+const TEXT_GET_TEXT_POINTER: u32 = 0x38;
+const TEXT_SET_MAX_SIZE: u32 = 0x40;
+const TEXT_SET_INPUT_MODE: u32 = 0x48;
+/// The longest text the box keeps, in units.
+const TEXT_CAPACITY: u32 = 64;
+/// 용사, in the handset's encoding.
+const DEFAULT_NAME: &[u8] = &[0xbf, 0xeb, 0xbb, 0xe7];
 /// `INetMgr`. 한쿠아 큰화 creates it while it starts, opens a socket and
 /// gives up its start-up when that answer is null; it only ever sets the
 /// socket up and releases it.
@@ -341,6 +369,16 @@ struct Connection {
     readable: Option<(u32, u32)>,
 }
 
+/// What the text box holds: its handset text, how much it takes, whether it
+/// has the keys, and the block `GetTextPtr` hands out.
+#[derive(Default)]
+struct TextControl {
+    text: Vec<u8>,
+    max: u32,
+    active: bool,
+    buffer: u32,
+}
+
 /// What an `IMemAStream` reads: the title's block, how much of it, and how far
 /// in the next read starts.
 #[derive(Default)]
@@ -379,6 +417,8 @@ struct State {
     pictures: BTreeMap<u32, Picture>,
     streams: BTreeMap<u32, MemoryStream>,
     stream_table: u32,
+    text_control: TextControl,
+    random: u32,
     picture_table: u32,
     interfaces: BTreeMap<u32, u32>,
     blocks: BTreeMap<u32, u32>,
@@ -447,6 +487,8 @@ impl Brew {
                 pictures: BTreeMap::new(),
                 streams: BTreeMap::new(),
                 stream_table: 0,
+                text_control: TextControl::default(),
+                random: 0x1234_5678,
                 picture_table: 0,
                 surfaces: Vec::new(),
                 interfaces: BTreeMap::new(),
@@ -790,9 +832,27 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
         (Surface::Platform, SLOT_STRING_JOIN) => string_join(core),
         (Surface::Platform, SLOT_STRING_COMPARE) => string_compare(core),
         (Surface::Platform, SLOT_STRING_COMPARE_IGNORING_CASE) => string_compare_ignoring_case(core),
+        (Surface::Platform, SLOT_STRING_FIND) => string_find(core),
         (Surface::Platform, SLOT_BOUNDED_STRING_COMPARE) => bounded_string_compare(core),
         (Surface::Platform, SLOT_STRING_SIZE) => Ok(read_string(core, core.read_param(0)?)?.len() as u32),
         (Surface::Platform, SLOT_FORMAT) => format(core),
+        (Surface::Platform, SLOT_RANDOM) => {
+            // A linear congruential generator is what the handset's own
+            // library used, and all a game asks of it is that it moves.
+            let [buffer, size] = params(core)?;
+            let size = size.min(MAX_TRANSFER);
+            let mut bytes = Vec::with_capacity(size as usize);
+            let mut state = brew.state.lock();
+            for _ in 0..size {
+                state.random = state.random.wrapping_mul(0x41c6_4e6d).wrapping_add(12345);
+                bytes.push((state.random >> 16) as u8);
+            }
+            drop(state);
+            if buffer != 0 {
+                core.write_bytes(buffer, &bytes)?;
+            }
+            Ok(buffer)
+        }
         (Surface::Platform, SLOT_WIDE_LENGTH) => {
             let address = core.read_param(0)?;
             if address == 0 {
@@ -803,6 +863,7 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
         }
         (Surface::Platform, SLOT_COMPARE) => memory_compare(core),
         (Surface::Platform, SLOT_TEXT_TO_WIDE) => text_to_wide(core),
+        (Surface::Platform, SLOT_WIDE_TO_TEXT) => wide_to_text(core),
         (Surface::Platform, SLOT_ALLOCATE) => brew.allocate(core, core.read_param(0)?),
         (Surface::Platform, SLOT_FREE) => {
             brew.free(core, core.read_param(0)?)?;
@@ -876,6 +937,41 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
         (Surface::Interface(INTERFACE_MEMORY_STREAM), STREAM_READ) => brew.read_stream(core),
         // Everything is in memory, so there is never anything to wait for.
         (Surface::Interface(INTERFACE_MEMORY_STREAM), STREAM_READABLE | STREAM_CANCEL) => Ok(0),
+        // Keys are the game's to act on: the box takes none of them.
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_HANDLE_EVENT) => Ok(0),
+        // The box is never drawn here, so where it is and how it types do not
+        // matter.
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_SET_RECTANGLE | TEXT_SET_INPUT_MODE) => Ok(0),
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_SET_ACTIVE) => {
+            brew.state.lock().text_control.active = core.read_param(1)? != 0;
+            Ok(0)
+        }
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_IS_ACTIVE) => Ok(brew.state.lock().text_control.active as u32),
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_RESET) => {
+            let mut state = brew.state.lock();
+            state.text_control.text.clear();
+            state.text_control.active = false;
+            Ok(0)
+        }
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_SET_MAX_SIZE) => {
+            brew.state.lock().text_control.max = core.read_param(1)?;
+            Ok(0)
+        }
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_SET_TEXT) => {
+            let [_, text, count] = params(core)?;
+            let units = if text == 0 { Vec::new() } else { wide_units(core, text, count as i32)? };
+            brew.state.lock().text_control.text = units.concat();
+            Ok(1)
+        }
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_GET_TEXT) => {
+            let [_, buffer, count] = params(core)?;
+            if buffer != 0 && count > 0 {
+                let text = brew.text_control_text();
+                core.write_bytes(buffer, &wide_text(&text, count.min(TEXT_CAPACITY + 1) * 2))?;
+            }
+            Ok(1)
+        }
+        (Surface::Interface(INTERFACE_TEXT_CONTROL), TEXT_GET_TEXT_POINTER) => brew.text_control_pointer(core),
         (_, OBJECT_ADD_REF) if !matches!(surface, Surface::File | Surface::Picture) => Ok(1),
         (_, OBJECT_RELEASE) if !matches!(surface, Surface::File | Surface::Picture) => Ok(0),
         (Surface::Shell, OBJECT_QUERY_INTERFACE) => brew.query_interface(core),
@@ -1197,6 +1293,28 @@ fn string_compare(core: &mut ArmCore) -> Result<u32> {
     })
 }
 
+/// `STRSTR`. 드래곤 files its pictures packed, under types such as
+/// `image/zmp`, and tells them from plain ones by looking for `/z` in the
+/// type; answered null, it took every packed picture for a plain one and
+/// read its compressed bytes as a bitmap header.
+fn string_find(core: &mut ArmCore) -> Result<u32> {
+    let [text, part] = params(core)?;
+    if text == 0 || part == 0 {
+        return Ok(0);
+    }
+
+    let haystack = read_string(core, text)?;
+    let needle = read_string(core, part)?;
+    if needle.is_empty() {
+        return Ok(text);
+    }
+
+    Ok(haystack
+        .windows(needle.len())
+        .position(|x| x == needle.as_slice())
+        .map_or(0, |index| text + index as u32))
+}
+
 /// `STRICMP`: the same comparison with ASCII letters taken as one case.
 ///
 /// 이카리아EX Ep2 finds its scenes in a table of 28-byte records by name with
@@ -1235,6 +1353,28 @@ fn text_to_wide(core: &mut ArmCore) -> Result<u32> {
     text.truncate(length as usize);
 
     core.write_bytes(destination, &wide_text(&text, size))?;
+
+    Ok(destination)
+}
+
+/// Wide text as the handset's own, as much as `size` bytes hold with the null.
+/// 드래곤 copies its hero's name out of the text box this way before it
+/// checks it and shows it.
+fn wide_to_text(core: &mut ArmCore) -> Result<u32> {
+    let [source, length, destination, size] = params(core)?;
+    if source == 0 || destination == 0 || size == 0 {
+        return Ok(destination);
+    }
+
+    let mut text = Vec::new();
+    for unit in wide_units(core, source, length as i32)? {
+        if text.len() + unit.len() + 1 > size as usize {
+            break;
+        }
+        text.extend_from_slice(&unit);
+    }
+    text.push(0);
+    core.write_bytes(destination, &text)?;
 
     Ok(destination)
 }
@@ -1508,6 +1648,47 @@ impl Brew {
         write_generic(core, out, object)?;
 
         Ok(0)
+    }
+
+    /// What the text box holds, or the name it stands in with when empty.
+    fn text_control_text(&self) -> Vec<u8> {
+        let state = self.state.lock();
+        let control = &state.text_control;
+        let mut text = if control.text.is_empty() {
+            DEFAULT_NAME.to_vec()
+        } else {
+            control.text.clone()
+        };
+
+        // As many characters as the title allows, a syllable counting one.
+        if control.max != 0 {
+            let mut kept = 0;
+            let mut count = 0;
+            while kept < text.len() && count < control.max {
+                kept += if text[kept] >= 0x80 { 2 } else { 1 };
+                count += 1;
+            }
+            text.truncate(kept.min(text.len()));
+        }
+
+        text
+    }
+
+    /// `GetTextPtr`: the text, in a block of the box's own.
+    fn text_control_pointer(&self, core: &mut ArmCore) -> Result<u32> {
+        let buffer = self.state.lock().text_control.buffer;
+        let buffer = if buffer == 0 {
+            let buffer = self.allocate(core, (TEXT_CAPACITY + 1) * 2)?;
+            self.state.lock().text_control.buffer = buffer;
+            buffer
+        } else {
+            buffer
+        };
+
+        let text = self.text_control_text();
+        core.write_bytes(buffer, &wide_text(&text, (TEXT_CAPACITY + 1) * 2))?;
+
+        Ok(buffer)
     }
 
     /// A fresh `IMemAStream`, sharing the one table every stream has.
