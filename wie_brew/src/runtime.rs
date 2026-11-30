@@ -195,7 +195,15 @@ const CLIP_RECTANGLE: u8 = 1;
 const GRAPHICS_RECTANGLE: u32 = 0x58;
 
 const MEMORY_FITS: u32 = 0x18;
-const MEMORY_FREE: u32 = 0x1c;
+/// `IHEAP_GetMemStats`: the bytes the title has allocated.
+///
+/// 몬스터 꾸루꾸루 finds out how a handset lays a picture out by measuring
+/// one: it reads this, destroys a 1x1 picture, reads it again and takes the
+/// difference for the picture's size, then looks back from that end for the
+/// pixel it drew. Answered with what was left free, the size came out
+/// negative and the offset it found sent its first clear of the screen into
+/// the heap.
+const MEMORY_USED: u32 = 0x1c;
 
 const SOURCE_ADD_LISTENER: u32 = 0x08;
 
@@ -936,7 +944,7 @@ async fn handle_trap(core: &mut ArmCore, brew: &mut Brew, id: SvcId) -> Result<u
         // The module walks its request up until this says no, and keeps the
         // largest block both this and the allocator will give.
         (Surface::Interface(INTERFACE_MEMORY), MEMORY_FITS) => Ok((core.read_param(1)? <= brew.available()) as u32),
-        (Surface::Interface(INTERFACE_MEMORY), MEMORY_FREE) => Ok(brew.available()),
+        (Surface::Interface(INTERFACE_MEMORY), MEMORY_USED) => Ok(brew.used()),
 
         (Surface::Interface(source @ (INTERFACE_SOUND | INTERFACE_TIMED)), SOURCE_ADD_LISTENER) => {
             let [_, function, context] = params(core)?;
@@ -1348,6 +1356,17 @@ impl Brew {
         let used: u32 = self.state.lock().blocks.values().sum();
 
         ARENA_SIZE.saturating_sub(used)
+    }
+
+    /// What the title has allocated: every block but the copies of its bitmaps
+    /// kept here, which a handset has no counterpart of and which go with the
+    /// picture they belong to.
+    fn used(&self) -> u32 {
+        let state = self.state.lock();
+        let all: u32 = state.blocks.values().sum();
+        let kept: u32 = state.images.values().filter_map(|x| state.blocks.get(&x.data)).sum();
+
+        all.saturating_sub(kept)
     }
 
     /// `MALLOC`. Nothing is zero bytes long here: 스쿨해저드 and 카트라이더레이싱
@@ -1908,15 +1927,22 @@ impl Brew {
             record[8..10].copy_from_slice(&width.to_le_bytes());
             core.write_bytes(info, &record)?;
         }
+        // Only a 16-bit bitmap can be a handset's picture where it lies, so it
+        // is the only one said not to have been reallocated - and the only one
+        // whose own pixels are followed. Any other is converted into a block
+        // of its own, which a title that measures one (몬스터 꾸루꾸루) needs to
+        // hear: told its 4-bit test picture was still its bitmap, it went on
+        // to measure the bitmap instead.
+        let in_place = bitmap::depth(&bytes) == Some(16);
         if reallocated != 0 {
-            core.write_bytes(reallocated, &[0])?;
+            core.write_bytes(reallocated, &[(!in_place) as u8])?;
         }
 
         self.state.lock().images.insert(
             object,
             KeptImage {
                 data: kept,
-                source: data,
+                source: if in_place { data } else { 0 },
                 source_bytes: bytes.clone(),
                 bytes,
             },

@@ -19,6 +19,14 @@ const SMALLER_PANELS: &[(u32, (u32, u32))] = &[
     // 카트라이더레이싱: its title picture is 120x146, and its menus and race
     // fill that much of the panel and leave the rest black.
     (26735, (120, 146)),
+    // 몬스터 꾸루꾸루: its back buffer is a 120x146 picture, and it fills
+    // whole rows of the panel the device information names into it. Told the
+    // panel is 176x220, the first clear ran each row 56 pixels past the
+    // picture and through the heap after it, and the run ended on an
+    // allocation that found every block taken.
+    (4681, (120, 146)),
+    // 이카리아EX Ep2: a 120x146 back buffer, blitted from the top-left.
+    (8312, (120, 146)),
 ];
 
 /// The licence file a title binds to the handset it was bought on.

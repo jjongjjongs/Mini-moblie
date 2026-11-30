@@ -57,6 +57,11 @@ pub fn bitmap_length(header: &[u8]) -> Option<usize> {
     (needed != 0 && needed <= MAX_BITMAP).then_some(needed)
 }
 
+/// A bitmap's bits per pixel.
+pub fn depth(data: &[u8]) -> Option<u16> {
+    (data.len() >= HEADER_SIZE && &data[..2] == b"BM").then(|| u16_at(data, BITS_PER_PIXEL_FIELD))
+}
+
 /// A bitmap's width and height, its rows counted whichever way they run.
 pub fn size(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < HEADER_SIZE || &data[..2] != b"BM" {

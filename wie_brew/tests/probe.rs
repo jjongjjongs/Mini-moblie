@@ -138,7 +138,7 @@ fn brew_probe() {
 
     // A host sizes its screen from the title's own quirk before the emulator
     // exists; `WIE_SCR_W`/`WIE_SCR_H` force a size instead, to try others.
-    let (screen_w, screen_h) = (176, 220);
+    let (screen_w, screen_h) = BrewEmulator::screen_size(&archive).unwrap_or((176, 220));
     let screen_w = std::env::var("WIE_SCR_W").ok().and_then(|x| x.parse().ok()).unwrap_or(screen_w);
     let screen_h = std::env::var("WIE_SCR_H").ok().and_then(|x| x.parse().ok()).unwrap_or(screen_h);
 
