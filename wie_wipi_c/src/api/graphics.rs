@@ -620,6 +620,14 @@ pub async fn fill_rect(context: &mut dyn WIPICContext, dst_fb: WIPICIndirectPtr,
         let source = Rgb565Pixel::from_color(color);
         let source_first = context.pixel_op_takes_source_first();
 
+        // A colour the title's translucency keys out draws nothing.
+        if pixel_op::mix_keys(context, kind, function, gctx.param1, [source])
+            .await?
+            .contains(&source)
+        {
+            return Ok(());
+        }
+
         // Read and write back only the rectangle. The two canvas round trips
         // this used to make - one to look at what was under the fill, one to
         // put the result back - staged the whole surface twice for a rectangle
@@ -1467,9 +1475,15 @@ pub async fn draw_image(
     let pairs = pixel_op_pairs(context, &framebuffer, dx, dy, w, h, &source, sx, sy, keyed)?;
 
     // A recognised operation is done here; anything else is asked, a pixel at a
-    // time, which is what the reference does for all of them.
+    // time, which is what the reference does for all of them. A translucency's
+    // keyed colours leave what is under them alone.
+    let keys = pixel_op::mix_keys(context, kind, function, grp_ctx.param1, pairs.iter().map(|pair| pair.3)).await?;
     let mut blended = Vec::with_capacity(pairs.len());
     for &(x, y, destination, source_pixel) in &pairs {
+        if keys.contains(&source_pixel) {
+            blended.push((x, y, destination));
+            continue;
+        }
         let result = match pixel_op::apply(kind, destination, source_pixel, source_first) {
             Some(result) => result,
             None => {
@@ -2463,8 +2477,13 @@ pub async fn copy_frame_buffer(
 
     let pairs = pixel_op_pairs(context, &dst_framebuffer, dx, dy, w, h, &src_framebuffer, sx, sy, false)?;
 
+    let keys = pixel_op::mix_keys(context, kind, function, gctx.param1, pairs.iter().map(|pair| pair.3)).await?;
     let mut blended = Vec::with_capacity(pairs.len());
     for &(x, y, destination, source_pixel) in &pairs {
+        if keys.contains(&source_pixel) {
+            blended.push((x, y, destination));
+            continue;
+        }
         let result = match pixel_op::apply(kind, destination, source_pixel, source_first) {
             Some(result) => result,
             None => {
@@ -3404,6 +3423,89 @@ pub async fn draw_line(context: &mut dyn WIPICContext, dst: WIPICIndirectPtr, x1
     let context_clip = context_clip(&gctx);
     let color = context_color(&framebuffer, &gctx);
 
+    // A line goes through the title's own pixel operation as a fill does.
+    // 블레이드마스터3 draws its sword strikes - the rays, the ring and the disc
+    // inside it - as lines and points through an operation that blends them
+    // into the field; drawn as though it were not there, every strike came
+    // down as a solid yellow disc ringed in yellow over the fight.
+    if let Some((kind, function)) = pixel_op::of_context(context, gctx.pixel_op_func_ptr, gctx.param1).await? {
+        if pixel_op::mix_keys(context, kind, function, gctx.param1, [Rgb565Pixel::from_color(color)])
+            .await?
+            .contains(&Rgb565Pixel::from_color(color))
+        {
+            return Ok(());
+        }
+
+        let (left, top) = (x1.min(x2), y1.min(y2));
+        let width = (x1.max(x2) as i64 - left as i64 + 1).min(i32::MAX as i64) as i32;
+        let height = (y1.max(y2) as i64 - top as i64 + 1).min(i32::MAX as i64) as i32;
+        let Some((left, top, width, height)) = clipped_rect(&context_clip, left, top, width, height) else {
+            return Ok(());
+        };
+
+        if let Some((left, top, cols, rows, mut pixels)) = framebuffer.read_rect_rgb565(context, left, top, width, height)? {
+            let source = Rgb565Pixel::from_color(color);
+            let source_first = context.pixel_op_takes_source_first();
+
+            for (x, y) in line_points(x1, y1, x2, y2) {
+                if x < left || y < top || x >= left + cols || y >= top + rows {
+                    continue;
+                }
+
+                let index = ((y - top) * cols + (x - left)) as usize;
+                let destination = pixels[index];
+                pixels[index] = match pixel_op::apply(kind, destination, source, source_first) {
+                    Some(result) => result,
+                    None => {
+                        let (a, b) = pixel_op::arguments(source_first, destination, source);
+
+                        context.call_function(function, &[a as WIPICWord, b as WIPICWord, gctx.param1]).await? as u16
+                    }
+                };
+            }
+
+            framebuffer.write_rect_rgb565(context, left, top, cols, rows, &pixels)?;
+
+            return Ok(());
+        }
+
+        // A surface that is not 16-bit is read and written through the canvas.
+        let existing = {
+            let canvas = framebuffer.canvas(context)?;
+            let surface = canvas.image();
+            let (surface_width, surface_height) = (surface.width() as i32, surface.height() as i32);
+
+            line_points(x1, y1, x2, y2)
+                .filter(|&(x, y)| x >= left && y >= top && x < left + width && y < top + height)
+                .filter(|&(x, y)| x >= 0 && y >= 0 && x < surface_width && y < surface_height)
+                .map(|(x, y)| (x, y, Rgb565Pixel::from_color(surface.get_pixel(x, y))))
+                .collect::<Vec<_>>()
+        };
+
+        let source = Rgb565Pixel::from_color(color);
+        let source_first = context.pixel_op_takes_source_first();
+        let mut drawn = Vec::with_capacity(existing.len());
+        for (x, y, destination) in existing {
+            let result = match pixel_op::apply(kind, destination, source, source_first) {
+                Some(result) => result,
+                None => {
+                    let (a, b) = pixel_op::arguments(source_first, destination, source);
+
+                    context.call_function(function, &[a as WIPICWord, b as WIPICWord, gctx.param1]).await? as u16
+                }
+            };
+            drawn.push((x, y, result));
+        }
+
+        let mut canvas = framebuffer.canvas(context)?;
+        for (x, y, pixel) in drawn {
+            canvas.put_pixel(x, y, Rgb565Pixel::to_color(pixel));
+        }
+        canvas.flush()?;
+
+        return Ok(());
+    }
+
     // A line along an axis is a one-pixel-thick rectangle, and writing it as
     // one skips staging the surface. This is the call a C engine draws its
     // sprites with - it lays each row of a sprite as a run - and 지크2 makes
@@ -3445,6 +3547,39 @@ pub async fn draw_line(context: &mut dyn WIPICContext, dst: WIPICIndirectPtr, x1
     canvas.flush()?;
 
     Ok(())
+}
+
+/// The pixels of the line from `(x1, y1)` to `(x2, y2)`, both ends included,
+/// in Bresenham's order - the same ones an axis-aligned line's rectangle
+/// covers.
+fn line_points(x1: i32, y1: i32, x2: i32, y2: i32) -> impl Iterator<Item = (i32, i32)> {
+    let (dx, dy) = ((x2 as i64 - x1 as i64).abs(), -(y2 as i64 - y1 as i64).abs());
+    let (sx, sy) = (if x1 < x2 { 1 } else { -1 }, if y1 < y2 { 1 } else { -1 });
+    let (mut x, mut y, mut error) = (x1 as i64, y1 as i64, dx + dy);
+    let mut done = false;
+
+    core::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+
+        let point = (x as i32, y as i32);
+        if x == x2 as i64 && y == y2 as i64 {
+            done = true;
+        } else {
+            let doubled = 2 * error;
+            if doubled >= dy {
+                error += dy;
+                x += sx;
+            }
+            if doubled <= dx {
+                error += dx;
+                y += sy;
+            }
+        }
+
+        Some(point)
+    })
 }
 
 pub async fn post_event(context: &mut dyn WIPICContext, id: i32, r#type: i32, param1: i32, param2: i32) -> Result<i32> {
@@ -4072,6 +4207,73 @@ mod tests {
         assert_eq!((drawn.r, drawn.g, drawn.b), (0x80, 0x00, 0x00), "the glyph should be copied");
     }
 
+    /// 블레이드마스터3's translucency (`0x6cb0`): a keyed alpha mix, its key
+    /// and its strength globals of the title's own. It is recognised and done
+    /// here, the colours a line or a fill is drawn in mix into what is under
+    /// them, and its key colour draws nothing.
+    #[futures_test::test]
+    async fn a_keyed_translucency_is_recognised_and_mixes() {
+        let mut context = test_context();
+        context.set_pixel_op_takes_source_first(false);
+
+        const MAGENTA: u32 = 0xf81f;
+        const ALPHA: i32 = 0x80;
+        static CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let calls = &CALLS;
+        context.set_guest_function(|_, args| {
+            CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if args[1] == MAGENTA {
+                args[0]
+            } else {
+                super::pixel_op::alpha_mix(args[0] as u16, args[1] as u16, ALPHA) as u32
+            }
+        });
+
+        let pgc_handle = context.alloc(core::mem::size_of::<super::WIPICGraphicsContext>() as u32).unwrap();
+        let pgc = context.data_ptr(pgc_handle).unwrap();
+        init_context(&mut context, pgc).await.unwrap();
+        set_context(&mut context, pgc, Idx::PixelopIdx, 0x6cb1).await.unwrap();
+
+        let (kind, _) = super::pixel_op::of_context(&mut context, 0x6cb1, 0xff).await.unwrap().unwrap();
+        assert_eq!(kind, super::pixel_op::PixelOp::Mix { alpha: ALPHA });
+
+        // White under a black line: half of each.
+        let destination = framebuffer_of(&mut context, 8, 2, &[0xffff_ffff; 16]).await;
+        set_context(&mut context, pgc, Idx::FgPixelIdx, 0xff00_0000).await.unwrap();
+        let before = calls.load(core::sync::atomic::Ordering::Relaxed);
+        super::draw_line(&mut context, destination, 0, 0, 7, 0, pgc).await.unwrap();
+        // Asked about the strength and the colour, not once per pixel.
+        assert!(calls.load(core::sync::atomic::Ordering::Relaxed) - before < 8);
+
+        // And a magenta line, the key, which leaves the white.
+        set_context(&mut context, pgc, Idx::FgPixelIdx, 0xffff_00ff).await.unwrap();
+        super::draw_line(&mut context, destination, 0, 1, 7, 1, pgc).await.unwrap();
+
+        let handle = read_generic(&context, context.data_ptr(destination).unwrap()).unwrap();
+        let drawn = super::FrameBuffer(handle).image(&mut context).unwrap();
+
+        let mixed = Rgb565Pixel::to_color(super::pixel_op::alpha_mix(0xffff, 0x0000, ALPHA));
+        let line = drawn.get_pixel(3, 0);
+        assert_eq!(
+            (line.r, line.g, line.b),
+            (mixed.r, mixed.g, mixed.b),
+            "the black line should be half-way to white"
+        );
+        let key = drawn.get_pixel(3, 1);
+        assert_eq!((key.r, key.g, key.b), (0xff, 0xff, 0xff), "the key colour should draw nothing");
+    }
+
+    /// The model is the title's own arithmetic: no strength is the first pixel,
+    /// all of it the second, and the channels do not carry into each other.
+    #[test]
+    fn the_translucency_keeps_to_its_ends_and_its_fields() {
+        for (first, second) in [(0xffffu16, 0x0000u16), (0xf800, 0x001f), (0x39e7, 0x8410)] {
+            assert_eq!(super::pixel_op::alpha_mix(first, second, 0), first);
+            assert_eq!(super::pixel_op::alpha_mix(first, second, 256), second);
+        }
+        assert_eq!((super::pixel_op::alpha_mix(0xf800, 0x001f, 0x80) >> 5) & 0x3f, 0);
+    }
+
     /// A fade of the title's own is recognised and done here, not asked about
     /// per pixel.
     ///
@@ -4265,6 +4467,58 @@ mod tests {
 
         let out = filled.get_pixel(0, 0);
         assert_eq!((out.r, out.g, out.b), (expected.r, expected.g, expected.b));
+    }
+
+    /// 블레이드마스터3 draws its sword strikes as lines through an operation
+    /// that blends them in, so a line, like a fill, meets what is under it -
+    /// and only on its own pixels.
+    #[futures_test::test]
+    async fn a_line_goes_through_the_titles_own_pixel_operation() {
+        let mut context = test_context();
+        context.set_guest_function(|_, args| super::pixel_op::additive(args[0] as u16, args[1] as u16) as u32);
+
+        let pgc_handle = context.alloc(core::mem::size_of::<super::WIPICGraphicsContext>() as u32).unwrap();
+        let pgc = context.data_ptr(pgc_handle).unwrap();
+        init_context(&mut context, pgc).await.unwrap();
+
+        let destination = framebuffer_of(&mut context, 3, 3, &[0xff40_4040; 9]).await;
+
+        set_context(&mut context, pgc, Idx::FgPixelIdx, 0x0020_2020).await.unwrap();
+        set_context(&mut context, pgc, Idx::PixelopIdx, 0x1234).await.unwrap();
+
+        // The diagonal, corner to corner.
+        super::draw_line(&mut context, destination, 0, 0, 2, 2, pgc).await.unwrap();
+
+        let handle = read_generic(&context, context.data_ptr(destination).unwrap()).unwrap();
+        let drawn = super::FrameBuffer(handle).image(&mut context).unwrap();
+
+        let grey = |level: u8| {
+            Rgb565Pixel::from_color(Color {
+                a: 0xff,
+                r: level,
+                g: level,
+                b: level,
+            })
+        };
+        let expected = Rgb565Pixel::to_color(super::pixel_op::additive(grey(0x40), grey(0x20)));
+
+        for index in 0..3 {
+            let out = drawn.get_pixel(index, index);
+            assert_eq!((out.r, out.g, out.b), (expected.r, expected.g, expected.b), "({index}, {index})");
+        }
+        let untouched = drawn.get_pixel(2, 0);
+        assert_eq!((untouched.r, untouched.g, untouched.b), (0x40, 0x40, 0x40));
+    }
+
+    #[test]
+    fn a_line_walks_every_pixel_between_its_ends() {
+        assert_eq!(
+            super::line_points(0, 0, 3, 0).collect::<alloc::vec::Vec<_>>(),
+            [(0, 0), (1, 0), (2, 0), (3, 0)]
+        );
+        assert_eq!(super::line_points(2, 2, 0, 0).collect::<alloc::vec::Vec<_>>(), [(2, 2), (1, 1), (0, 0)]);
+        assert_eq!(super::line_points(0, 0, 0, 0).collect::<alloc::vec::Vec<_>>(), [(0, 0)]);
+        assert_eq!(super::line_points(0, 0, 4, 2).count(), 5);
     }
 
     /// XOR mode draws through the built-in the reference plants for it, even

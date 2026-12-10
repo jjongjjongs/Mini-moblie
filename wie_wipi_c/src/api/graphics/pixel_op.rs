@@ -74,6 +74,10 @@ pub enum PixelOp {
     /// mixed in quarters with the second - `weight` of it and `4 - weight` of
     /// the other. See [`blend`].
     Blend { level: i32, weight: u32 },
+    /// The second pixel laid over the first at `alpha`/256, channel by
+    /// channel, except where the second is a colour the title keys out - there
+    /// the first is kept. See [`alpha_mix`] and [`mix_keys_out`].
+    Mix { alpha: i32 },
     /// Something else. The title is asked for every pixel.
     Guest,
 }
@@ -184,6 +188,32 @@ fn towards(pixel: u16, level: i32) -> u16 {
 /// remembered answer is held to a pair each frame - see [`frame_passed`].
 pub fn blend(first: u16, second: u16, level: i32, weight: u32) -> u16 {
     mix(towards(first, level), second, weight)
+}
+
+/// 블레이드마스터3's operation at `0x6cb0`, the one it draws its sword strikes,
+/// its dimmed backdrops and its screen fades through: a translucency.
+///
+/// ```text
+/// if second == key: return first
+/// each of r (5 bits), g (6), b (5):
+///     out = (first * (256 - alpha) + second * alpha) >> 8
+/// return (r << 11) + (g << 5) + b
+/// ```
+///
+/// The key and the alpha are globals of the title's own (`[0x1500360 + 0x68]`
+/// and the halfword at `+0x90`), so the alpha is fitted from what the function
+/// answers and the key is asked colour by colour - see [`mix_keys_out`]. The
+/// sum is not masked in the title's code, so neither is it here.
+pub fn alpha_mix(first: u16, second: u16, alpha: i32) -> u16 {
+    let rest = 256i32.wrapping_sub(alpha);
+    let channel = |shift: u32, mask: i32| {
+        let (a, b) = ((first as i32 >> shift) & mask, (second as i32 >> shift) & mask);
+        a.wrapping_mul(rest).wrapping_add(b.wrapping_mul(alpha)) >> 8
+    };
+
+    ((channel(11, 0x1f) << 11)
+        .wrapping_add(channel(5, 0x3f) << 5)
+        .wrapping_add(channel(0, 0x1f))) as u16
 }
 
 pub fn fade(first: u16, _second: u16, target: i32, weight: i32) -> u16 {
@@ -331,6 +361,26 @@ const KNOWN_LIMIT: usize = 64;
 /// argument order, and the model is replayed through the same one - so this
 /// compares what the operation says against what we would have said for it.
 async fn still_answers(context: &mut dyn WIPICContext, function: WIPICWord, param: WIPICWord, operation: PixelOp) -> Result<bool> {
+    // A translucency's strength can move a little between draws - 블레이드마스터3
+    // fades a portrait in a step a frame - and the first probe, black under a
+    // dark grey, answers the same for every strength within a band of
+    // thirty-odd. White over black and black over white each answer with every
+    // channel at its full width, a band of four at most, and offset from each
+    // other, so the two together see any step a title takes.
+    if matches!(operation, PixelOp::Mix { .. }) {
+        let source_first = context.pixel_op_takes_source_first();
+        for (destination, source) in [(0xffffu16, 0x0000u16), (0x0000, 0xffff)] {
+            let (a, b) = arguments(source_first, destination, source);
+            let expected = apply(operation, destination, source, source_first);
+            let answer = context.call_function(function, &[a as WIPICWord, b as WIPICWord, param]).await? as u16;
+            if Some(answer) != expected {
+                return Ok(false);
+            }
+        }
+
+        return Ok(true);
+    }
+
     let Some(&(destination, source)) = PROBES.first() else {
         return Ok(true);
     };
@@ -374,6 +424,31 @@ pub async fn classify(context: &mut dyn WIPICContext, function: WIPICWord, param
 
         tracing::debug!("pixel operation at {function:#x} param {param} no longer answers as {remembered:?}; asking again");
         KNOWN.lock().retain(|(key, _)| *key != (function, param));
+
+        // A translucency whose strength moved is still a translucency: its
+        // strength is a global the title changes between draws - 블레이드마스터3
+        // draws each ring of a strike at its own - so only the strength is
+        // fitted again, from the fixed probes, rather than the whole family
+        // from forty.
+        if matches!(remembered, PixelOp::Mix { .. }) {
+            let source_first = context.pixel_op_takes_source_first();
+            let mut asked = Vec::with_capacity(PROBES.len() + 2);
+            for &(destination, source) in PROBES.iter().chain(&[(0xffff, 0x0000), (0x0000, 0xffff)]) {
+                let (a, b) = arguments(source_first, destination, source);
+                let answer = context.call_function(function, &[a as WIPICWord, b as WIPICWord, param]).await? as u16;
+                asked.push(((a, b), answer));
+            }
+
+            if let Some(alpha) = fit_mix(&asked) {
+                let operation = PixelOp::Mix { alpha };
+                let mut known = KNOWN.lock();
+                if known.len() < KNOWN_LIMIT {
+                    known.push(((function, param), operation));
+                }
+
+                return Ok(operation);
+            }
+        }
     }
 
     let source_first = context.pixel_op_takes_source_first();
@@ -439,6 +514,8 @@ pub async fn classify(context: &mut dyn WIPICContext, function: WIPICWord, param
             .find(|&(level, weight)| matches(&asked, &|a, b| blend(a, b, level, weight)))
         {
             PixelOp::Blend { level, weight }
+        } else if let Some(alpha) = fit_mix(&asked) {
+            PixelOp::Mix { alpha }
         } else {
             PixelOp::Guest
         }
@@ -473,6 +550,94 @@ fn fit_fade(matches: &Matches) -> Option<(i32, i32)> {
     }
 
     None
+}
+
+/// Finds the translucency, if the answers are one.
+///
+/// A probe the operation answered with its first pixel where the model would
+/// not is a key the probes happened to carry, and is let through - but only
+/// one colour's worth of them, since a title keys out one colour; everything
+/// else has to match exactly. The ordinary strengths are tried before the
+/// rest of what the title's halfword can hold.
+fn fit_mix(asked: &[((u16, u16), u16)]) -> Option<i32> {
+    let fits = |alpha: i32| {
+        let mut key = None;
+        for &((a, b), answer) in asked {
+            if alpha_mix(a, b, alpha) == answer {
+                continue;
+            }
+            if answer != a || key.is_some_and(|key| key != b) {
+                return false;
+            }
+            key = Some(b);
+        }
+
+        // A model that only fits by calling half the probes keys is not one.
+        asked.iter().filter(|&&((_, b), _)| Some(b) == key).count() * 4 <= asked.len()
+    };
+
+    (0..=256).chain(-512..0).chain(257..=768).find(|&alpha| fits(alpha))
+}
+
+/// Which colours a [`PixelOp::Mix`] keys out, as far as the title has said so.
+const MIX_KEYS_LIMIT: usize = 4096;
+static MIX_KEYS: Mutex<Vec<(WIPICWord, WIPICWord, u16, bool)>> = Mutex::new(Vec::new());
+
+/// Whether a [`PixelOp::Mix`] operation keys `colour` out: hands back its
+/// first pixel for it where the translucency would not.
+///
+/// Asked with two sentinels underneath, as [`keys_out`] asks. Only an answer
+/// the model could not have given is taken for a key, so a strength that
+/// leaves the first pixel as it is - zero - says nothing either way and is
+/// not remembered.
+pub async fn mix_keys_out(context: &mut dyn WIPICContext, function: WIPICWord, param: WIPICWord, colour: u16, alpha: i32) -> Result<bool> {
+    if let Some(&(.., answer)) = MIX_KEYS.lock().iter().find(|&&(f, p, c, _)| (f, p, c) == (function, param, colour)) {
+        return Ok(answer);
+    }
+
+    let source_first = context.pixel_op_takes_source_first();
+    let (mut keyed, mut decisive) = (true, false);
+    for sentinel in [colour ^ 0xffff, colour ^ 0x0f0f] {
+        let (a, b) = arguments(source_first, sentinel, colour);
+        let answer = context.call_function(function, &[a as WIPICWord, b as WIPICWord, param]).await? as u16;
+        keyed &= answer == a;
+        decisive |= alpha_mix(a, b, alpha) != a;
+    }
+
+    if !decisive {
+        return Ok(false);
+    }
+
+    let mut cache = MIX_KEYS.lock();
+    if cache.len() < MIX_KEYS_LIMIT {
+        cache.push((function, param, colour, keyed));
+    }
+
+    Ok(keyed)
+}
+
+/// The colours among `colours` a [`PixelOp::Mix`] keys out; none for any other
+/// operation.
+pub async fn mix_keys(
+    context: &mut dyn WIPICContext,
+    operation: PixelOp,
+    function: WIPICWord,
+    param: WIPICWord,
+    colours: impl IntoIterator<Item = u16>,
+) -> Result<alloc::collections::BTreeSet<u16>> {
+    let mut keys = alloc::collections::BTreeSet::new();
+    let PixelOp::Mix { alpha } = operation else {
+        return Ok(keys);
+    };
+
+    let distinct: alloc::collections::BTreeSet<u16> = colours.into_iter().collect();
+    for colour in distinct {
+        if mix_keys_out(context, function, param, colour, alpha).await? {
+            keys.insert(colour);
+        }
+    }
+
+    Ok(keys)
 }
 
 /// What a context draws through, if anything.
@@ -538,6 +703,9 @@ pub fn apply(operation: PixelOp, destination: u16, source: u16, source_first: bo
         PixelOp::Second => Some(second(a, b)),
         PixelOp::Fade { target, weight } => Some(fade(a, b, target, weight)),
         PixelOp::Blend { level, weight } => Some(blend(a, b, level, weight)),
+        // The key is not in the model; a draw through it leaves the colours
+        // [`mix_keys`] names as they are before it gets here.
+        PixelOp::Mix { alpha } => Some(alpha_mix(a, b, alpha)),
         // The key is not known here, so the colour-keyed copy has no closed
         // form to apply - its draw path is a keyed blit, not this loop. Asked
         // per pixel it would still be right (the guest answers with the source
