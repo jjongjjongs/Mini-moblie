@@ -797,6 +797,26 @@ fn emit_arm_block_body(a: &mut Asm, op: &ArmOp, pc: u32) {
     }
 }
 
+/// `bx` to the target in `eax`: bit 0 selects Thumb, and the PC drops it (and
+/// bit 1 too, for ARM).
+fn emit_interworking_pc(a: &mut Asm) {
+    x64!(a
+        ; mov ecx, eax
+        ; and ecx, 1
+        ; mov edx, ecx
+        ; shl edx, 1
+        ; or edx, -4
+        ; and eax, edx
+        ; mov [rbx + PC], eax
+        ; mov edx, [rbx + CPSR]
+        ; and edx, !(1 << 5)
+        ; mov r8d, ecx
+        ; shl r8d, 5
+        ; or edx, r8d
+        ; mov [rbx + CPSR], edx
+    );
+}
+
 /// Emit an ARM trace terminator (branch / bx / computed-PC data-proc / ldm-pc).
 /// A conditional terminator falls through to `end_pc` when not taken.
 fn emit_arm_terminator(a: &mut Asm, op: &ArmOp, pc: u32, end_pc: u32) {
@@ -824,21 +844,7 @@ fn emit_arm_terminator(a: &mut Asm, op: &ArmOp, pc: u32, end_pc: u32) {
             } else {
                 x64!(a ; mov eax, [rbx + ro(rm)]);
             }
-            x64!(a
-                ; mov ecx, eax
-                ; and ecx, 1
-                ; mov edx, ecx
-                ; shl edx, 1
-                ; or edx, -4
-                ; and eax, edx
-                ; mov [rbx + PC], eax
-                ; mov edx, [rbx + CPSR]
-                ; and edx, !(1 << 5)
-                ; mov r8d, ecx
-                ; shl r8d, 5
-                ; or edx, r8d
-                ; mov [rbx + CPSR], edx
-            );
+            emit_interworking_pc(a);
         }
         ArmOp::DataProc { opcode, rn, op2, .. } => {
             // rd == 15: compute the result and use it as the branch target (no
@@ -849,7 +855,9 @@ fn emit_arm_terminator(a: &mut Asm, op: &ArmOp, pc: u32, end_pc: u32) {
         }
         ArmOp::Block { .. } => {
             emit_arm_block_body(a, op, pc);
-            // The loaded r15 is already in regs[15]; fall through to the exit.
+            // The loaded r15 is in regs[15]; it interworks as `bx` does.
+            x64!(a ; mov eax, [rbx + PC]);
+            emit_interworking_pc(a);
         }
         _ => unreachable!(),
     }

@@ -843,6 +843,23 @@ fn emit_arm_block_body(a: &mut Asm, op: &ArmOp, pc: u32) {
     }
 }
 
+/// `bx` to the target in `w0`: bit 0 selects Thumb, and the PC drops it (and
+/// bit 1 too, for ARM).
+fn emit_interworking_pc(a: &mut Asm) {
+    a64!(a ; and w9, w0, #1);
+    mov_imm32!(a, w10, 0xffff_fffc);
+    a64!(a
+        ; orr w10, w10, w9, lsl #1
+        ; and w0, w0, w10
+        ; str w0, [x19, #PC]
+        ; ldr w10, [x19, #CPSR]
+        ; movz w11, #0x20
+        ; bic w10, w10, w11
+        ; orr w10, w10, w9, lsl #5
+        ; str w10, [x19, #CPSR]
+    );
+}
+
 fn emit_arm_terminator(a: &mut Asm, op: &ArmOp, pc: u32, end_pc: u32) {
     let cond = match op {
         ArmOp::Branch { cond, .. } | ArmOp::BranchEx { cond, .. } | ArmOp::DataProc { cond, .. } | ArmOp::Block { cond, .. } => *cond,
@@ -870,18 +887,7 @@ fn emit_arm_terminator(a: &mut Asm, op: &ArmOp, pc: u32, end_pc: u32) {
             } else {
                 a64!(a ; ldr w0, [x19, #ro(rm)]);
             }
-            a64!(a ; and w9, w0, #1);
-            mov_imm32!(a, w10, 0xffff_fffc);
-            a64!(a
-                ; orr w10, w10, w9, lsl #1
-                ; and w0, w0, w10
-                ; str w0, [x19, #PC]
-                ; ldr w10, [x19, #CPSR]
-                ; movz w11, #0x20
-                ; bic w10, w10, w11
-                ; orr w10, w10, w9, lsl #5
-                ; str w10, [x19, #CPSR]
-            );
+            emit_interworking_pc(a);
         }
         ArmOp::DataProc { opcode, rn, op2, .. } => {
             emit_arm_op2(a, op2);
@@ -890,6 +896,9 @@ fn emit_arm_terminator(a: &mut Asm, op: &ArmOp, pc: u32, end_pc: u32) {
         }
         ArmOp::Block { .. } => {
             emit_arm_block_body(a, op, pc);
+            // The loaded r15 is in regs[15]; it interworks as `bx` does.
+            a64!(a ; ldr w0, [x19, #PC]);
+            emit_interworking_pc(a);
         }
         _ => unreachable!(),
     }

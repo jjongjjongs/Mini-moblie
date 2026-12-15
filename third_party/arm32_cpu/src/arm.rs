@@ -543,10 +543,19 @@ impl Cpu {
                             mmu.w32(idx_addr, val);
                         } else {
                             // load
-                            self.reg[r] = mmu.r32(idx_addr);
+                            let loaded = mmu.r32(idx_addr);
+                            self.reg[r] = loaded;
                             if r == reg::PC && s == 1 {
                                 self.reg[reg::CPSR] = self.reg[reg::SPSR];
                                 self.reg.update_bank();
+                            } else if r == reg::PC {
+                                // `ldm ..., {..., pc}` interworks on ARMv5T+,
+                                // as `ldr pc` does: an ARM function's
+                                // `pop {r3, pc}` back to a Thumb caller (an odd
+                                // return address) continues in Thumb.
+                                self.reg[reg::CPSR] = (self.reg[reg::CPSR] & !(1u32 << cpsr::T))
+                                    | (loaded.get_bit(0) << cpsr::T);
+                                self.reg[reg::PC] = loaded & !1u32;
                             }
                         };
                         rem -= 1u32 << r;
@@ -700,6 +709,40 @@ mod test {
         let (pc, thumb) = ldr_pc_lands_at(0x0000_0201);
         assert_eq!(pc, 0x0000_0200, "bit 0 is cleared from the branch target");
         assert!(thumb, "an odd loaded value selects Thumb");
+    }
+
+    /// `ldmfd sp!, {r3, pc}` interworks as `ldr pc` does.
+    fn ldm_pc_lands_at(target: u32) -> (u32, bool) {
+        use crate::ExampleMem;
+
+        // ldmfd sp!, {r3, pc} = 0xE8BD8008, with sp at 0x10 holding r3 and pc.
+        let mut data = [0u8; 0x18];
+        data[0..4].copy_from_slice(&0xE8BD_8008u32.to_le_bytes());
+        data[0x14..0x18].copy_from_slice(&target.to_le_bytes());
+
+        let mut mmu = ExampleMem::new_with_data(&data);
+        let mut cpu = Cpu::new();
+        cpu.reg_set(Mode::User, reg::PC, 0x00);
+        cpu.reg_set(Mode::User, reg::CPSR, 0x10);
+        cpu.reg_set(Mode::User, reg::SP, 0x10);
+
+        cpu.step(&mut mmu);
+
+        (cpu.reg_get(Mode::User, reg::PC), cpu.thumb_mode())
+    }
+
+    #[test]
+    fn ldm_pc_interworks_to_thumb_on_odd_target() {
+        let (pc, thumb) = ldm_pc_lands_at(0x0000_0201);
+        assert_eq!(pc, 0x0000_0200, "bit 0 is cleared from the return address");
+        assert!(thumb, "an odd return address selects Thumb");
+    }
+
+    #[test]
+    fn ldm_pc_stays_arm_on_even_target() {
+        let (pc, thumb) = ldm_pc_lands_at(0x0000_0200);
+        assert_eq!(pc, 0x0000_0200);
+        assert!(!thumb, "an even return address stays in ARM");
     }
 
     #[test]

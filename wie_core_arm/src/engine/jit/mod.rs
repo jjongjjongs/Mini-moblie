@@ -2668,6 +2668,33 @@ mod tests {
     }
 
     #[test]
+    fn jit_arm_ldm_pc_returns_to_a_thumb_caller_in_thumb() {
+        // An ARM function's `pop {r4, pc}` to an odd return address goes on in
+        // Thumb (ARMv5T): 크림슨하트's array constructor at 0x1dd2c4, called
+        // through `bx r7` from Thumb, returned this way and its caller ran on in
+        // ARM until it faulted.
+        let mut code = arm(&[
+            0xe926_0090, // CODE+0: stmfd r6!,{r4,r7}
+            0xe8b6_8010, // CODE+4: ldmfd r6!,{r4,pc}
+            0x0000_0000, // CODE+8 pad
+            0x0000_0000, // CODE+0xC pad
+        ]);
+        code.extend_from_slice(&0x2555u16.to_le_bytes()); // CODE+0x10: movs r5,#0x55 (Thumb)
+        code.extend_from_slice(&0xe7ffu16.to_le_bytes()); // CODE+0x12: b CODE+0x14 (Thumb)
+        let mut regs = [0u32; 15];
+        regs[4] = 0xaaaa_aaaa;
+        regs[7] = (CODE + 0x10) | 1; // return address (Thumb)
+        regs[6] = DATA + 0x8000;
+        regs[13] = DATA + 0x8000;
+        assert_same_arm(&code, &regs, CODE + 0x14);
+
+        let (outcome, after, _) = drive(setup_arm(JitEngine::new(), &code, &regs), CODE + 0x14, 37);
+        assert_eq!(outcome, Outcome::End);
+        assert_eq!(after[5], 0x55, "the Thumb caller ran");
+        assert_ne!(after[16] & (1 << 5), 0, "in Thumb");
+    }
+
+    #[test]
     fn jit_arm_ldr_str() {
         // str r0,[r4]; ldr r1,[r4]; str r2,[r4,#4]!; ldr r3,[r4],#-4; b next
         let code = arm(&[

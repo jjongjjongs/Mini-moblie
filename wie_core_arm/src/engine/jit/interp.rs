@@ -870,6 +870,9 @@ fn arm_terminator(ctx: &mut JitCtx, op: &ArmOp, pc: u32, end_pc: u32) -> u32 {
             if let Some(reason) = arm_block(ctx, op, pc) {
                 return reason;
             }
+            // A loaded PC interworks on ARMv5T, as `bx` does: an ARM
+            // function's `pop {r3, pc}` returns to its Thumb caller in Thumb.
+            branch_exchange(ctx, ctx.regs[15]);
         }
         _ => unreachable!(),
     }
