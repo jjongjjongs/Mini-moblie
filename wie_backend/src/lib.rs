@@ -7,6 +7,7 @@ pub mod billing;
 pub mod canvas;
 mod database;
 mod executor;
+pub mod grandchase;
 pub mod gz;
 mod local_network;
 mod platform;

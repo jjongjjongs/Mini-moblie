@@ -986,6 +986,9 @@ struct LgtBillingGateway {
     /// Whether this is 트릭스터's community connection, answered by
     /// `wie_backend::trickster`.
     trickster: bool,
+    /// Whether this is 그랜드체이스's network connection, answered by
+    /// `wie_backend::grandchase`.
+    grandchase: bool,
 }
 
 impl LgtBillingGateway {
@@ -995,6 +998,7 @@ impl LgtBillingGateway {
             settling: false,
             answers_next: false,
             trickster: false,
+            grandchase: false,
         }
     }
 
@@ -1002,6 +1006,7 @@ impl LgtBillingGateway {
     fn for_title(aid: &str) -> Self {
         Self {
             trickster: aid == wie_backend::trickster::AID,
+            grandchase: aid == wie_backend::grandchase::AID,
             ..Self::new()
         }
     }
@@ -1021,6 +1026,8 @@ impl wie_backend::LocalConnection for LgtBillingGateway {
         }
         let response = if self.trickster {
             wie_backend::trickster::response(request)
+        } else if self.grandchase {
+            wie_backend::grandchase::response(request)
         } else if self.answers_next {
             wie_backend::billing::lgt_local_big_endian_record_next_response(request).or_else(|| wie_backend::billing::response(request))
         } else {
