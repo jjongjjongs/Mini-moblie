@@ -40,7 +40,7 @@
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 
-use super::{LocalConnection, LocalEndpoint, LocalRead, bpnet, candy_shop::CandyShop, com2us, fisher, levelup, sejung, stadium};
+use super::{LocalConnection, LocalEndpoint, LocalRead, bpnet, candy_shop::CandyShop, com2us, crimsonheart, fisher, levelup, sejung, stadium};
 
 /// The names the gateway went by. Both resolve to [`ADDRESS`].
 const HOSTS: [&str; 2] = ["ngw.gxg.com", "ngph.gxg.com"];
@@ -483,6 +483,18 @@ impl LocalConnection for GxgConnection {
                     Some(answer) => self.outgoing.extend_from_slice(&frame(&version, b"DPC", &answer)),
                     None => tracing::warn!("gxg: no answer for data to {:?}", self.target),
                 },
+                // 크림슨하트's 유료 상점; see [`crimsonheart`].
+                b"DP"
+                    if self
+                        .target
+                        .as_ref()
+                        .is_some_and(|(host, port)| (host.as_str(), *port) == crimsonheart::TARGET) =>
+                {
+                    match crimsonheart::answer(&body) {
+                        Some(answer) => self.outgoing.extend_from_slice(&frame(&version, b"DPC", &answer)),
+                        None => tracing::warn!("gxg: no answer for data to {:?}", self.target),
+                    }
+                }
                 // 슈퍼프로야구2012's authentication; see [`bpnet`].
                 b"DP" if self.target.as_ref().is_some_and(|(host, port)| (host.as_str(), *port) == bpnet::TARGET) => match bpnet::answer(&body) {
                     Some(answer) => self.outgoing.extend_from_slice(&frame(&version, b"DPC", &answer)),
@@ -822,6 +834,32 @@ mod tests {
         let mut pending = buffer[..length].to_vec();
         let (_, kind, body) = take_frame(&mut pending).unwrap();
         assert_eq!((&kind, body.as_slice()), (b"DPC", &[0u8][..]));
+    }
+
+    /// 크림슨하트's 유료 상점 off the device log: the open, byte for byte, then
+    /// the catalogue's request.
+    #[test]
+    fn crimson_hearts_catalogue_is_carried_and_answered() {
+        let open = hex("303039333437313834323031303030303030303030000000000000000000000e3132312e3235342e3136392e3636333430313000000100");
+        let catalogue = hex("340001800000000000000000ff0000007b2270686f6e655f6e6f223a223031303030303030303030222c2274797065223a307d00");
+
+        let endpoint = GxgEndpoint::new();
+        let mut connection = connection(&endpoint);
+        connection.write(&frame(VERSION, b"IPC", &open));
+        assert_eq!(read_answer(connection.as_mut()).0, *b"ICC");
+
+        connection.write(&frame(VERSION, b"DPC", &catalogue));
+        let (kind, body) = read_answer(connection.as_mut());
+        assert_eq!(&kind, b"DPC");
+        assert_eq!(body[3], 0x80, "answered under the request's command");
+        assert_eq!(u16::from_le_bytes([body[0], body[1]]) as usize, body.len());
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]

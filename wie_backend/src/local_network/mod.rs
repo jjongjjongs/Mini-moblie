@@ -27,6 +27,7 @@ mod bpnet;
 pub(crate) mod candy_shop;
 mod capture;
 mod com2us;
+mod crimsonheart;
 mod dragoneyes;
 mod dsp;
 mod epichearts;
