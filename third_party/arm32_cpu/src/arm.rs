@@ -13,6 +13,8 @@ enum Instruction {
     BranchEx, // Branch (and link, for BLX) and exchange (i.e. switch to THUMB)
     Branch,
     Clz,
+    DspMultiply,   // ARMv5TE SMLAxy, SMLAWy, SMULWy, SMLALxy, SMULxy
+    SaturatingAdd, // ARMv5TE QADD, QSUB, QDADD, QDSUB
     DataProc0,
     DataProc1,
     DataProc2,
@@ -31,13 +33,15 @@ enum Instruction {
     Undefined,
 }
 
-const INST_MATCH_ORDER: [Instruction; 19] = [
+const INST_MATCH_ORDER: [Instruction; 21] = [
     Instruction::Branch,
     Instruction::BranchEx,
     Instruction::Clz,
     Instruction::Swap,
     Instruction::PsrImm,
     Instruction::PsrReg,
+    Instruction::DspMultiply,
+    Instruction::SaturatingAdd,
     Instruction::DataProc0,
     Instruction::DataProc1,
     Instruction::DataProc2,
@@ -62,6 +66,8 @@ impl Instruction {
             BranchEx    => (0x0fff_ffd0, 0x012f_ff10),
             Branch      => (0x0e00_0000, 0x0a00_0000),
             Clz         => (0x0fff_0ff0, 0x016f_0f10),
+            DspMultiply => (0x0f90_0090, 0x0100_0080),
+            SaturatingAdd => (0x0f90_0ff0, 0x0100_0050),
             DataProc0   => (0x0e00_0010, 0x0000_0000),
             DataProc1   => (0x0e00_0090, 0x0000_0010),
             DataProc2   => (0x0e00_0000, 0x0200_0000),
@@ -171,6 +177,108 @@ impl Cpu {
                 }
 
                 self.reg[rd] = self.reg[rm].leading_zeros();
+            }
+            DspMultiply => {
+                // The ARMv5TE signed multiplies on halfwords. Read as the
+                // data-processing word they would otherwise fall into, a
+                // `smulbb` left its destination as it was: 크림슨하트 indexes
+                // its equipment table with one (0x11a07c) and looked up an
+                // item that was not there.
+                let rd = inst.extract(16, 4) as Reg;
+                let rn = inst.extract(12, 4) as Reg;
+                let rs = inst.extract(8, 4) as Reg;
+                let rm = inst.extract(0, 4) as Reg;
+                if [rd, rn, rs, rm].contains(&reg::PC) {
+                    return false;
+                }
+
+                let half = |value: u32, top: bool| -> i32 {
+                    if top {
+                        (value >> 16) as i16 as i32
+                    } else {
+                        value as i16 as i32
+                    }
+                };
+                let x = inst.get_bit(5) != 0;
+                let y = inst.get_bit(6) != 0;
+                let (m, s_) = (self.reg[rm], self.reg[rs]);
+
+                match inst.extract(21, 2) {
+                    // SMLAxy: Rd = Rm.x * Rs.y + Rn, Q on overflow.
+                    0b00 => {
+                        let product = half(m, x) * half(s_, y);
+                        let (sum, overflow) = product.overflowing_add(self.reg[rn] as i32);
+                        self.reg[rd] = sum as u32;
+                        if overflow {
+                            self.reg[reg::CPSR] |= 1 << 27;
+                        }
+                    }
+                    // SMLAWy (x clear) and SMULWy (x set): the top 32 bits of
+                    // the 48-bit Rm * Rs.y.
+                    0b01 => {
+                        let product = ((m as i32 as i64 * half(s_, y) as i64) >> 16) as i32;
+                        if x {
+                            self.reg[rd] = product as u32;
+                        } else {
+                            let (sum, overflow) = product.overflowing_add(self.reg[rn] as i32);
+                            self.reg[rd] = sum as u32;
+                            if overflow {
+                                self.reg[reg::CPSR] |= 1 << 27;
+                            }
+                        }
+                    }
+                    // SMLALxy: RdHi:RdLo += Rm.x * Rs.y.
+                    0b10 => {
+                        let accumulator = combine64(self.reg[rd], self.reg[rn]) as i64;
+                        let sum = accumulator.wrapping_add((half(m, x) * half(s_, y)) as i64);
+                        let (hi, lo) = split64(sum as u64);
+                        self.reg[rd] = hi;
+                        self.reg[rn] = lo;
+                    }
+                    // SMULxy: Rd = Rm.x * Rs.y.
+                    _ => {
+                        self.reg[rd] = (half(m, x) * half(s_, y)) as u32;
+                    }
+                }
+            }
+            SaturatingAdd => {
+                let rn = inst.extract(16, 4) as Reg;
+                let rd = inst.extract(12, 4) as Reg;
+                let rm = inst.extract(0, 4) as Reg;
+                if [rd, rn, rm].contains(&reg::PC) {
+                    return false;
+                }
+
+                let mut saturated = false;
+                let mut saturate = |value: i64| -> i32 {
+                    if value > i32::MAX as i64 {
+                        saturated = true;
+                        i32::MAX
+                    } else if value < i32::MIN as i64 {
+                        saturated = true;
+                        i32::MIN
+                    } else {
+                        value as i32
+                    }
+                };
+                let m = self.reg[rm] as i32 as i64;
+                let n = self.reg[rn] as i32 as i64;
+                let result = match inst.extract(21, 2) {
+                    0b00 => saturate(m + n),
+                    0b01 => saturate(m - n),
+                    0b10 => {
+                        let doubled = saturate(2 * n) as i64;
+                        saturate(m + doubled)
+                    }
+                    _ => {
+                        let doubled = saturate(2 * n) as i64;
+                        saturate(m - doubled)
+                    }
+                };
+                self.reg[rd] = result as u32;
+                if saturated {
+                    self.reg[reg::CPSR] |= 1 << 27;
+                }
             }
             DataProc0 | DataProc1 | DataProc2 => {
                 let i = inst.get_bit(25);
@@ -466,7 +574,22 @@ impl Cpu {
 
                 let addr = if p == 0 { base } else { post_addr };
 
-                if l == 0 {
+                if l == 0 && s == 1 {
+                    // ARMv5TE LDRD (h clear) and STRD (h set): Rd and Rd+1,
+                    // a doubleword at a word-aligned address. Read as a
+                    // halfword store, an `ldrd` loaded nothing and an `strd`
+                    // wrote half of one register.
+                    let rd2 = (rd + 1) & 0xf;
+                    let addr = addr & !3;
+                    if h == 0 {
+                        let (low, high) = (mmu.r32(addr), mmu.r32(addr.wrapping_add(4)));
+                        self.reg[rd] = low;
+                        self.reg[rd2] = high;
+                    } else {
+                        mmu.w32(addr, self.reg[rd]);
+                        mmu.w32(addr.wrapping_add(4), self.reg[rd2]);
+                    }
+                } else if l == 0 {
                     // store
                     debug_assert!(s == 0 && h == 1);
                     let val = self.reg[rd].wrapping_add(((rd == reg::PC) as u32) * 8);
@@ -483,7 +606,9 @@ impl Cpu {
 
                 // post-indexing implies writeback
                 // make sure we don't overwrite rd if it was a load
-                if (p == 0 || w == 1) && (rd != rn || l == 0) {
+                // An LDRD that loads its own base keeps what it loaded.
+                let loads_base = l == 0 && s == 1 && h == 0 && (rd == rn || ((rd + 1) & 0xf) == rn);
+                if (p == 0 || w == 1) && (rd != rn || l == 0) && !loads_base {
                     self.reg[rn] = post_addr;
                 }
             }
@@ -709,6 +834,97 @@ mod test {
         let (pc, thumb) = ldr_pc_lands_at(0x0000_0201);
         assert_eq!(pc, 0x0000_0200, "bit 0 is cleared from the branch target");
         assert!(thumb, "an odd loaded value selects Thumb");
+    }
+
+    /// Runs one ARM word with r0..r4 set as given, over 0x20 bytes of memory
+    /// whose words from 0x10 are `memory`; the registers and memory after.
+    fn run_one(inst: u32, regs: [u32; 5], memory: [u32; 4]) -> ([u32; 5], [u32; 4], bool) {
+        use crate::ExampleMem;
+
+        let mut data = [0u8; 0x20];
+        data[0..4].copy_from_slice(&inst.to_le_bytes());
+        for (i, word) in memory.iter().enumerate() {
+            data[0x10 + 4 * i..0x14 + 4 * i].copy_from_slice(&word.to_le_bytes());
+        }
+
+        let mut mmu = ExampleMem::new_with_data(&data);
+        let mut cpu = Cpu::new();
+        cpu.reg_set(Mode::User, reg::PC, 0x00);
+        cpu.reg_set(Mode::User, reg::CPSR, 0x10);
+        for (r, value) in regs.iter().enumerate() {
+            cpu.reg_set(Mode::User, r as Reg, *value);
+        }
+
+        cpu.step(&mut mmu);
+
+        let regs = core::array::from_fn(|r| cpu.reg_get(Mode::User, r as Reg));
+        let memory = core::array::from_fn(|i| mmu.r32(0x10 + 4 * i as u32));
+        let q = cpu.reg_get(Mode::User, reg::CPSR).get_bit(27) != 0;
+        (regs, memory, q)
+    }
+
+    #[test]
+    fn the_halfword_multiplies_take_the_halves_they_name() {
+        // r1 = (-2 << 16) | 3, r2 = (5 << 16) | -4 (0xfffc).
+        let (a, b) = (0xfffe_0003, 0x0005_fffc);
+        let regs = [0, a, b, 100, 0];
+
+        // smulbb r0, r1, r2: 3 * -4.
+        assert_eq!(run_one(0xE160_0281, regs, [0; 4]).0[0], -12i32 as u32);
+        // smultb r0, r1, r2: -2 * -4.
+        assert_eq!(run_one(0xE160_02A1, regs, [0; 4]).0[0], 8);
+        // smultt r0, r1, r2: -2 * 5.
+        assert_eq!(run_one(0xE160_02E1, regs, [0; 4]).0[0], -10i32 as u32);
+        // smlabb r0, r1, r2, r3: 3 * -4 + 100.
+        assert_eq!(run_one(0xE100_3281, regs, [0; 4]).0[0], 88);
+        // smulwb r0, r1, r2: (a * -4) >> 16.
+        assert_eq!(
+            run_one(0xE120_02A1, regs, [0; 4]).0[0],
+            ((a as i32 as i64 * -4) >> 16) as u32
+        );
+        // smlawt r0, r1, r2, r3: ((a * 5) >> 16) + 100.
+        assert_eq!(
+            run_one(0xE120_32C1, regs, [0; 4]).0[0],
+            (((a as i32 as i64 * 5) >> 16) + 100) as u32
+        );
+        // smlalbb r3, r4, r1, r2: r4:r3 (0:100) + 3 * -4.
+        let after = run_one(0xE144_3281, regs, [0; 4]).0;
+        assert_eq!((after[4], after[3]), (0, 88));
+    }
+
+    #[test]
+    fn the_saturating_adds_stop_at_the_ends_and_set_q() {
+        let regs = [0, 0x7fff_fff0, 0x20, 0, 0];
+
+        // qadd r0, r1, r2 saturates.
+        assert_eq!(
+            run_one(0xE102_0051, regs, [0; 4]),
+            ([i32::MAX as u32, 0x7fff_fff0, 0x20, 0, 0], [0; 4], true)
+        );
+        // qsub r0, r1, r2 does not.
+        let (after, _, q) = run_one(0xE122_0051, regs, [0; 4]);
+        assert_eq!((after[0], q), (0x7fff_ffd0, false));
+        // qdadd r0, r1, r2 and qdsub r0, r1, r2 double r2 first.
+        assert_eq!(run_one(0xE142_0051, [0, 1, 0x20, 0, 0], [0; 4]).0[0], 0x41);
+        assert_eq!(
+            run_one(0xE162_0051, [0, 1, 0x20, 0, 0], [0; 4]).0[0],
+            -63i32 as u32
+        );
+    }
+
+    #[test]
+    fn a_doubleword_moves_two_registers() {
+        // ldrd r2, r3, [r4]
+        let (after, _, _) = run_one(
+            0xE1C4_20D0,
+            [0, 0, 0, 0, 0x10],
+            [0x1111_1111, 0x2222_2222, 0, 0],
+        );
+        assert_eq!((after[2], after[3]), (0x1111_1111, 0x2222_2222));
+
+        // strd r2, r3, [r4, #8]
+        let (_, memory, _) = run_one(0xE1C4_20F8, [0, 0, 0xaaaa_aaaa, 0xbbbb_bbbb, 0x10], [0; 4]);
+        assert_eq!(memory, [0, 0, 0xaaaa_aaaa, 0xbbbb_bbbb]);
     }
 
     /// `ldmfd sp!, {r3, pc}` interworks as `ldr pc` does.

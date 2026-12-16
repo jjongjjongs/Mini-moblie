@@ -191,6 +191,13 @@ pub(crate) fn decode_arm(inst: u32, pc: u32) -> Option<ArmOp> {
     if m(0x0f90_0ff0, 0x0100_0000) {
         return None; // MRS / MSR register (PSR)
     }
+    // The ARMv5TE halfword multiplies (SMULxy, SMLAxy, SMULWy, SMLAWy,
+    // SMLALxy) and saturating adds (QADD, QSUB, QDADD, QDSUB) sit in the
+    // data-processing space and would be compiled as a compare there:
+    // 크림슨하트's `smulbb` at 0x11a07c left its index unmultiplied.
+    if m(0x0f90_0090, 0x0100_0080) || m(0x0f90_0ff0, 0x0100_0050) {
+        return None;
+    }
     // Data processing: DataProc0 (reg, shift-by-imm), DataProc1 (reg,
     // shift-by-reg), DataProc2 (immediate). The unconditional space (cond 0xF)
     // for these is the extension space, not data processing, so fall back.

@@ -2695,6 +2695,36 @@ mod tests {
     }
 
     #[test]
+    fn jit_arm_halfword_multiplies_and_doublewords_match_the_interpreter() {
+        // The ARMv5TE words in the data-processing space: compiled as the
+        // compare they look like, 크림슨하트's `smulbb` index stayed as it was.
+        let code = arm(&[
+            0xe160_0281, // smulbb r0, r1, r2
+            0xe100_3281, // smlabb r0, r1, r2, r3 (overwrites r0)
+            0xe160_02e1, // smultt r0, r1, r2
+            0xe144_3281, // smlalbb r3, r4, r1, r2
+            0xe102_6051, // qadd r6, r1, r2
+            0xe1c7_80f0, // strd r8, r9, [r7]
+            0xe1c7_a0d0, // ldrd r10, r11, [r7]
+            B_NEXT_ARM,
+        ]);
+        let mut regs = [0u32; 15];
+        regs[1] = 0xfffe_0003;
+        regs[2] = 0x0005_fffc;
+        regs[3] = 100;
+        regs[7] = DATA + 0x200;
+        regs[8] = 0x1234_5678;
+        regs[9] = 0x9abc_def0;
+        regs[13] = DATA + 0x8000;
+        assert_same_arm(&code, &regs, CODE + 0x20);
+
+        let (outcome, after, _) = drive(setup_arm(JitEngine::new(), &code, &regs), CODE + 0x20, 37);
+        assert_eq!(outcome, Outcome::End);
+        assert_eq!((after[10], after[11]), (0x1234_5678, 0x9abc_def0));
+        assert_eq!(after[5], 0, "r5 untouched");
+    }
+
+    #[test]
     fn jit_arm_ldr_str() {
         // str r0,[r4]; ldr r1,[r4]; str r2,[r4,#4]!; ldr r3,[r4],#-4; b next
         let code = arm(&[
