@@ -645,7 +645,7 @@ mod tests {
     fn read_answer(connection: &mut dyn LocalConnection) -> ([u8; 3], Vec<u8>) {
         assert!(matches!(connection.read(&mut [0; 16]), LocalRead::Pending));
 
-        let mut buffer = [0u8; 1024];
+        let mut buffer = [0u8; 8192];
         let LocalRead::Data(length) = connection.read(&mut buffer) else {
             panic!("no answer");
         };
